@@ -1,0 +1,71 @@
+[package]
+name = "o-o"
+version = "1.0.0-alpha.1"
+description = "O!o! — Universal unread message notifier"
+authors = ["Volodymyr Moskvin"]
+homepage = "https://o-o.conus.vision/"
+repository = "https://github.com/conus-vision/O-o"
+edition = "2021"
+rust-version = "1.88"
+resolver = "3"
+
+[lib]
+name = "o_o_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-notification = "2"
+tauri-plugin-autostart = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+quick-xml = "0.37"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+imap = "2"
+native-tls = "0.2"
+mailparse = "0.15"
+keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service"] }
+sysinfo = "0.33"
+regex = "1"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["serde"] }
+rand = "0.8"
+tiny_http = "0.12"
+dirs = "5"
+base64 = "0.22"
+png = "0.17"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Threading",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+] }
+windows = { version = "0.61", features = [
+    "Media_Ocr",
+    "Graphics_Imaging",
+    "Storage_Streams",
+    "Security_Cryptography",
+    "Globalization",
+    "Foundation_Collections",
+    "Win32_UI_Accessibility",
+    "Win32_System_Com",
+    "Win32_System_Variant",
+    "Win32_Foundation",
+] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

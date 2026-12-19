@@ -1,0 +1,84 @@
+# O!o! — Windows tray notifier for unread messages
+
+**O!o! 1.0 Alpha** collects alerts from WhatsApp, Viber, Telegram, Microsoft Teams and Gmail in the Windows system tray. Give important people their own sound, let other messages wait, and schedule quiet hours.
+
+[Download Windows x64 EXE](https://github.com/conus-vision/O-o/releases/download/v1.0.0-alpha.1/O-o-1.0-Alpha-windows-x64.exe) · [Release notes and SHA-256](https://github.com/conus-vision/O-o/releases/tag/v1.0.0-alpha.1) · [Watch the 20-second demo](https://github.com/conus-vision/O-o/releases/download/v1.0.0-alpha.1/O-o-1.0-Alpha-demo.mp4) · [Report an issue](https://github.com/conus-vision/O-o/issues)
+
+## Who is it for?
+
+If you work across several chats and an email inbox, checking every app interrupts your work. A designer waiting for approval can star the client, silence a busy group and leave everything else in the tray. A support lead can set a reminder for a customer and let urgent contacts through after hours.
+
+The tray icon changes when a new alert arrives. Left-click it to see the panel. Right-click it for settings, a manual check, pause controls or **Quit**. Closing Settings keeps the tray app running.
+
+## Install on Windows
+
+1. Use Windows x64 with the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Save the standalone EXE to a permanent folder. There is no setup wizard.
+2. The alpha is unsigned. In PowerShell, run `Get-FileHash .\O-o-1.0-Alpha-windows-x64.exe -Algorithm SHA256` and compare the result with the release checksum. Windows may show a publisher warning. Follow your device’s security policy.
+3. Run the EXE. Look for the eyes in the notification area, including the hidden icons menu. Right-click **O!o! → Settings**, then select **Inbox → Test VIP** to check local alerts.
+
+When upgrading, quit your previous copy first. To remove the app, turn off **Start at login**, quit from the tray and remove the executable. Settings and credentials are stored separately.
+
+## Set up notifications
+
+- **General → Language** switches between English (default), Українська, Français and Русский. Existing language choices are preserved. Use the information button in the window header for **About**.
+- **Services** enables each app. Start with **Auto** and allow Windows notifications in Windows Settings and in each messaging client. The first scan is quiet. Try **Check now** after a real message arrives.
+- **Inbox** lets you star a sender, classify them as normal or ignore them. Marking a message read only acknowledges it in O!o! Opening a service may open its main window.
+- **Contacts** supports exact, substring and regular expression rules. Choose **VIP only** to filter other senders or **Quiet + VIP** to keep ordinary alerts in the inbox without sounding a reminder. Sender rules need a name or address. A badge count alone cannot identify a contact.
+- **General** controls volume, sounds, popup behavior, repeated reminders, quiet hours, VIP exceptions, preview privacy, theme and startup. A timed pause silences sounds and reminders. Some popups can remain visible.
+- **AI** has a separate language for replies. The default shortcut is **Ctrl+Alt+Shift+Enter**. Configure an installed Ollama model or a compatible provider first. Review the draft before inserting it into the original window. **Ctrl+Enter** inserts the draft and **Ctrl+Shift+Enter** translates and inserts it. The receiving app controls sending.
+
+## Where alerts come from
+
+| Source | What this alpha can read | Limits |
+| --- | --- | --- |
+| Windows Auto | Available Windows notifications, badges and window titles, including some browser and Phone Link signals | Depends on the client, notification permissions, language and Windows version. Counts can be incomplete or duplicated. |
+| WhatsApp and Viber | Auto or a user-configured webhook | No direct account API connector. |
+| Gmail | IMAP with an app password or Gmail REST with an OAuth access token | Up to 20 unseen messages for IMAP or 15 REST results per scan. |
+| Telegram | Updates addressed to a bot using its token | Does not read a personal Telegram inbox. A bot using another updates consumer may conflict. |
+| Microsoft Teams | Microsoft Graph access token with chat access | Uses previews from up to 20 chats. The token test checks identity, which alone does not prove chat access. |
+| Webhook | Optional HTTP receiver for your own bridge | Disabled by default. No phone client is bundled. |
+
+For supported connectors, expand the service, select **API** or **Both**, enter the required details, run **Test** and save the credential. Supply your own tokens. The alpha has no interactive OAuth sign-in or automatic token renewal.
+
+## Privacy and local data
+
+Auto mode reads local Windows signals. Hiding previews controls what is displayed. Rules, preferences, the optional AI profile and webhook token are stored in `%APPDATA%\o-o\o-o-config.json`. Service and AI credentials use Windows Credential Manager. Keep configuration files and screenshots with personal content out of issue reports.
+
+The optional webhook listens on **all network interfaces over unencrypted HTTP**. Use a trusted network and restrict access with your firewall. Send the token in an Authorization Bearer header. Never publish the sample command with a real token.
+
+The AI composer can read text from the foreground app and use OCR. A chosen AI provider may receive chat context, draft text and profile fields. Vision mode can include a screenshot. The initial provider is local Ollama. Disable the assistant if you do not want to use it. Pasting uses the Windows clipboard. Review the [alpha limitations](docs/alpha-review.md) before using sensitive data.
+
+## Verification
+
+| Checked for this release | Still needs hands-on testing |
+| --- | --- |
+| TypeScript and production Vite build, 11 Vitest tests, 36 Rust tests, Windows x64 release build | Fresh Windows installations, WebView2 setup, autostart, sound, system tray and multi-monitor behavior |
+| Rule priority, quiet hours, VIP reminders, local acknowledgment, synthetic toast XML, SQLite notification data, badges and window counts | Live Windows clients, Phone Link, end-to-end delivery, startup permissions and real-world duplicate rates |
+| Authenticated webhook requests on loopback, token rotation, oversized request rejection, email parsing, AI response parsing and stale composer session rejection | Phone automation, Gmail, Teams, Telegram bots, online LLMs, real OCR accuracy and paste behavior in each chat client |
+| Main React UI in Chromium with simulated Tauri data, all five tabs, language changes and About in four languages | Native WebView2 usability with assistive technology and editorial review by native speakers |
+
+## Roadmap
+
+Next priorities are a clean-PC test matrix, better reporting of connector failures, safer webhook setup, and improved consistency between Windows signals and API results. Later candidates include token renewal, installer signing and better platform coverage. These are plans with no promised dates. See the [code review](docs/alpha-review.md) for outstanding issues.
+
+## Build from source
+
+Use Node.js and npm, Rust 1.88 or newer with the MSVC toolchain, Visual Studio C++ build tools, a Windows SDK and WebView2. From the repository root, run
+
+```powershell
+npm ci
+npm run typecheck
+npm test
+cargo test --locked --lib --manifest-path src-tauri/Cargo.toml
+npm run tauri:dev
+```
+
+Stop the development app before building. To create a standalone Windows executable, run
+
+```powershell
+npm run tauri:build -- --no-bundle
+```
+
+The default output is `src-tauri/target/release/o-o.exe`. If another copy is running from that path, quit it or set a different `CARGO_TARGET_DIR` before building.
+
+Created by **Conus Vision**, 2026. Author **Volodymyr Moskvin**.

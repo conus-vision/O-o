@@ -1,0 +1,19 @@
+cff-version: 1.2.0
+message: "Please use the following metadata when citing O!o!."
+title: "O!o! — Windows tray notifier for unread messages"
+type: software
+authors:
+  - family-names: Moskvin
+    given-names: Volodymyr
+    affiliation: Conus Vision
+repository-code: "https://github.com/conus-vision/O-o"
+url: "https://o-o.conus.vision/"
+version: "1.0.0-alpha.1"
+date-released: 2026-12-20
+keywords:
+  - Windows
+  - system tray
+  - unread messages
+  - messenger notifications
+  - quiet hours
+  - Tauri

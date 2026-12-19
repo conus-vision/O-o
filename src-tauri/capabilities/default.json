@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capability for O!o! main, popup, and composer windows",
+  "windows": ["main", "popup", "composer"],
+  "permissions": [
+    "core:default",
+    "core:event:default",
+    "core:window:default",
+    "notification:default",
+    "autostart:default"
+  ]
+}
