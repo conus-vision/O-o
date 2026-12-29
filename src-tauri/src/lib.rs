@@ -19,6 +19,8 @@ mod rules;
 mod storage;
 mod tray;
 
+pub use tray::show_about_window;
+
 use chrono::Utc;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -37,6 +39,7 @@ use crate::models::{
     ProviderMode, RawNotificationEvent, SourceKind, TrayStatus, WebhookConfig,
 };
 use crate::providers::webhook::{start_webhook_server, WebhookCommand, WebhookHandle};
+use crate::providers::local_ollama::LocalOllama;
 use crate::storage::ConfigStore;
 
 pub const EVENT_STATE: &str = "o-o://state";
@@ -291,6 +294,7 @@ fn vision_capture_includes_the_image_even_with_a_short_text_hint() {
 
 struct SharedRuntime {
     engine: Mutex<NotificationEngine>,
+    local_ollama: Mutex<LocalOllama>,
     store: ConfigStore,
     webhook: Mutex<Option<WebhookHandle>>,
     telegram_offset: AtomicI64,
@@ -305,8 +309,11 @@ impl SharedRuntime {
     fn new(version: String) -> Self {
         let store = ConfigStore::new();
         let config = store.load();
+        let mut local_ollama = LocalOllama::default();
+        local_ollama.configure(&config.ai);
         Self {
             engine: Mutex::new(NotificationEngine::new(config, version)),
+            local_ollama: Mutex::new(local_ollama),
             store,
             webhook: Mutex::new(None),
             telegram_offset: AtomicI64::new(0),
@@ -316,6 +323,19 @@ impl SharedRuntime {
             composer_transition: tokio::sync::Mutex::new(()),
             hotkey_controller: Mutex::new(None),
         }
+    }
+
+    fn ai_for_request(&self) -> AiConfig {
+        let mut ai = self.engine.lock().unwrap().config.ai.clone();
+        if ai.provider == LlmProviderKind::Ollama {
+            self.local_ollama.lock().unwrap().resolve(&mut ai.ollama_url);
+        }
+        ai
+    }
+
+    async fn ollama_models(&self, mut url: String) -> Result<Vec<String>, String> {
+        self.local_ollama.lock().unwrap().resolve(&mut url);
+        providers::llm::fetch_ollama_models(&url).await
     }
 
     fn edit_config(&self, edit: impl FnOnce(&mut models::AppConfig)) -> Result<(), String> {
@@ -466,7 +486,7 @@ impl SharedRuntime {
         let next_status = if !ai.enabled {
             NotificationEngine::default_ai_status(&cfg)
         } else if ai.provider == LlmProviderKind::Ollama {
-            match providers::llm::fetch_ollama_models(&ai.ollama_url).await {
+            match self.ollama_models(ai.ollama_url.clone()).await {
                 Ok(models) => {
                     let chosen = ai.ollama_model.trim();
                     if chosen.is_empty() {
@@ -1425,6 +1445,7 @@ fn update_ai_config(
         ai = next.ai.clone();
         eng.update_config(next);
     }
+    rt.local_ollama.lock().unwrap().configure(&ai);
     if !ai.enabled {
         rt.hide_composer_window(&app);
     }
@@ -1464,8 +1485,8 @@ fn save_ai_secret(
 }
 
 #[tauri::command]
-async fn fetch_ollama_models(base_url: String) -> Result<Vec<String>, String> {
-    providers::llm::fetch_ollama_models(&base_url).await
+async fn fetch_ollama_models(rt: State<'_, Arc<SharedRuntime>>, base_url: String) -> Result<Vec<String>, String> {
+    rt.ollama_models(base_url).await
 }
 
 #[tauri::command]
@@ -1478,7 +1499,7 @@ async fn test_ai_connection(
     rt: State<'_, Arc<SharedRuntime>>,
     secret_override: Option<String>,
 ) -> Result<ProTestResult, String> {
-    let ai_cfg = rt.engine.lock().unwrap().config.ai.clone();
+    let ai_cfg = rt.ai_for_request();
     let api_key = secret_override
         .filter(|s| !s.trim().is_empty())
         .or_else(|| rt.get_ai_api_key(ai_cfg.provider));
@@ -1496,7 +1517,7 @@ async fn composer_analyze(
     session_id: String,
     force_vision: bool,
 ) -> Result<ContextAnalysisResult, String> {
-    let ai_cfg = rt.engine.lock().unwrap().config.ai.clone();
+    let ai_cfg = rt.ai_for_request();
     let api_key = rt.get_ai_api_key(ai_cfg.provider);
 
     let (raw_context, screenshot_b64, lifetime) = {
@@ -1529,7 +1550,7 @@ async fn composer_autocomplete(
     target_lang: String,
 ) -> Result<AutocompleteResult, String> {
     let lifetime = require_session(&rt.active_composer.lock().unwrap(), &session_id)?.lifetime.subscribe();
-    let ai_cfg = rt.engine.lock().unwrap().config.ai.clone();
+    let ai_cfg = rt.ai_for_request();
     if !ai_cfg.enabled || !ai_cfg.autocomplete_enabled {
         return Ok(AutocompleteResult {
             suggestions: Vec::new(),
@@ -1560,7 +1581,7 @@ async fn composer_submit(
     // A delayed translation must never be inserted into a newer conversation.
     let lifetime = require_session(&rt.active_composer.lock().unwrap(), &session_id)?.lifetime.subscribe();
     let final_text = if let Some(lang) = translate_to.filter(|l| !l.trim().is_empty()) {
-        let ai_cfg = rt.engine.lock().unwrap().config.ai.clone();
+        let ai_cfg = rt.ai_for_request();
         let api_key = rt.get_ai_api_key(ai_cfg.provider);
         during_session(lifetime, providers::llm::translate_reply(
             &ai_cfg,
@@ -1631,19 +1652,20 @@ fn composer_cancel(app: AppHandle, rt: State<'_, Arc<SharedRuntime>>, session_id
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let context = tauri::generate_context!();
+    let runtime = Arc::new(SharedRuntime::new(context.package_info().version.to_string()));
+    let initial_snapshot = runtime.engine.lock().unwrap().snapshot();
+    *models::UI_LANGUAGE.write().unwrap() = initial_snapshot.config.preferences.language;
+
+    // Tauri creates the configured webviews before setup. They can invoke get_state immediately.
     tauri::Builder::default()
+        .manage(Arc::clone(&runtime))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec!["--minimized"]),
         ))
-        .setup(|app| {
-            let version = app.package_info().version.to_string();
-            let runtime = Arc::new(SharedRuntime::new(version));
-            app.manage(Arc::clone(&runtime));
-
-            let initial_snapshot = runtime.engine.lock().unwrap().snapshot();
-            *models::UI_LANGUAGE.write().unwrap() = initial_snapshot.config.preferences.language;
+        .setup(move |app| {
             if initial_snapshot.config.preferences.launch_at_login {
                 let _ = app.autolaunch().enable();
             }
@@ -1652,6 +1674,7 @@ pub fn run() {
                 match action_id {
                     "tray_left_click" => toggle_tray_popup(handle, &rt_menu),
                     "open" => tray::show_main_window(handle),
+                    "about" => show_about_window(handle),
                     "read_all" => {
                         rt_menu.engine.lock().unwrap().acknowledge_all();
                         hide_custom_popup(handle);
@@ -1739,15 +1762,6 @@ pub fn run() {
                         api.prevent_close();
                         let _ = win_clone.hide();
                     }
-                });
-            }
-
-            // Show the sleek tray panel once on manual launch (skip when launched with --minimized)
-            if !std::env::args().any(|a| a == "--minimized") {
-                let handle = app.handle().clone();
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(550)).await;
-                    show_custom_popup(&handle, "panel", None, false);
                 });
             }
 
@@ -1874,10 +1888,12 @@ pub fn run() {
             composer_submit,
             composer_cancel,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building O!o! application")
-        .run(|_app_handle, event| {
+        .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
+                let runtime = app_handle.state::<Arc<SharedRuntime>>();
+                *runtime.local_ollama.lock().unwrap() = LocalOllama::default();
                 platform::cleanup_os_temp();
             }
         });

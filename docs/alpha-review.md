@@ -4,6 +4,39 @@ Updated 2026-12-29. Scope includes the Windows Tauri service, React windows, the
 
 ## Alpha 2
 
+### Tray startup and local Ollama
+
+Manual launch and login both leave the panel hidden. A tray click opens the panel, and a new alert can still show a notification. About uses the popup header, close control and footer in both themes.
+
+On Windows, an access-denied error binding the default local port can indicate a reserved range. The app first checks for an existing listener, then starts the installed Ollama server on an available loopback port only when the default local provider is enabled. Model discovery, health checks, analysis, suggestions and translations use the session address. The address on disk remains unchanged.
+
+The optional test below requires Windows to exclude port 11434, the standard per-user Ollama installation and the local `qwen3.5:4b` model. It exercises model discovery, a synthetic chat request and release of the temporary port.
+
+```powershell
+cargo test --locked --lib --manifest-path src-tauri/Cargo.toml windows_ollama_session -- --ignored
+```
+
+### Startup and interface language
+
+The Tauri builder registers shared state before it creates any webviews. Each window can request its first snapshot immediately. The settings window only displays a startup error while it lacks valid state.
+
+After `npm run build`, run `python tests/language_smoke.py` with Playwright and Chromium installed. The test starts with a Russian browser locale and no saved preference. It checks the English default, keyboard navigation, dismissal without saving, restoring Russian after a reload and recovery from a failed initial snapshot.
+
+### Follow-up for About and Ollama
+
+The tray opens **About** on demand. Its WebView2 instance uses the browser arguments from the main window so both can share the same profile. The Windows test opens and closes About twice, checks that the window stays visible and verifies that Settings stays hidden. Run it on a Windows desktop with WebView2 installed.
+
+```powershell
+cargo test --locked --bin o-o --manifest-path src-tauri/Cargo.toml about_window_lifecycle -- --ignored
+npm run build
+python tests/about_smoke.py
+python tests/composer_smoke.py
+```
+
+The two Python tests use Playwright and Chromium with synthetic data. They cover localized About content, closing with Escape, preserving the draft after a connection error and retrying text or vision analysis. The Rust tests exercise a refused local connection and an invalid server address. See [Ollama troubleshooting](../README.md#if-ollama-is-unavailable) for Windows port conflicts.
+
+### Original Alpha 2 checks
+
 - **Voice typing.** The editor starts with the writing language. The microphone language can change independently of the translation target. A local AudioWorklet delivers 16 kHz mono samples to a dedicated TinyASR worker. Partial results stay in the preview. Only the final transcript changes the original selection. The editor blocks paste actions and autocomplete while dictation is active. Stop finishes the current segment. Escape, loss of focus while recording or a new session discards it. A timer ends each segment after 90 seconds.
 - **Downloads.** The app asks before downloading missing files from the [pinned upstream revision](https://github.com/dkaraush/tinyasr/tree/8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0). The worker checks file length and SHA-256 on both download and cache reads. The cache `o-o-tinyasr-v10` holds compressed models and the WASM binary. Audio is transient. The configured provider can receive completed drafts when autocomplete resumes or the user requests translation.
 - **Failed writes.** Contact rules, service changes and tray pauses previously modified live state before the settings file was saved. A failed change could remove unread items or leave a pause active. The engine now saves the candidate configuration under the same lock before applying it. A regression test simulates a failed save. Unrelated updates also preserve the AI health result.

@@ -1,10 +1,10 @@
 # O!o! — Windows tray alerts, voice typing and AI replies
 
-**O!o! 1.0 Alpha 2** brings unread alerts from WhatsApp, Viber, Telegram, Microsoft Teams and Gmail to the Windows system tray. Star important contacts, set quiet hours and give VIPs a separate sound. In **AI Composer** you can [dictate a reply](#dictate-a-reply) on your PC, edit it and translate it before inserting it in the chat.
+**O!o! 1.0 Alpha 2, Update 1** brings unread alerts from WhatsApp, Viber, Telegram, Microsoft Teams and Gmail to the Windows system tray. Star important contacts, set quiet hours and give VIPs a separate sound. In **AI Composer** you can [dictate a reply](#dictate-a-reply) on your PC, edit it and translate it before inserting it in the chat.
 
 [Как надиктовать ответ по-русски](docs/dictation-ru.md) · [Website](https://o-o.conus.vision/) · [Changes in Alpha 2](docs/alpha-review.md#alpha-2)
 
-[Download Windows x64 EXE](https://github.com/conus-vision/O-o/releases/download/v1.0.0-alpha.2/O-o-1.0-Alpha-2-windows-x64.exe) · [Release notes and SHA-256](https://github.com/conus-vision/O-o/releases/tag/v1.0.0-alpha.2) · [Watch the 40-second demo](https://github.com/conus-vision/O-o/releases/download/v1.0.0-alpha.1/O-o-1.0-Alpha-demo.mp4) · [Report an issue](https://github.com/conus-vision/O-o/issues)
+[Download Windows x64 EXE](https://github.com/conus-vision/O-o/releases/download/v1.0.0-alpha.2.1/O-o-1.0-Alpha-2-Update-1-windows-x64.exe) · [Release notes and SHA-256](https://github.com/conus-vision/O-o/releases/tag/v1.0.0-alpha.2.1) · [Watch the 40-second demo](https://github.com/conus-vision/O-o/releases/download/v1.0.0-alpha.1/O-o-1.0-Alpha-demo.mp4) · [Report an issue](https://github.com/conus-vision/O-o/issues)
 
 ## Who is it for?
 
@@ -12,19 +12,20 @@ If you work with clients in several languages, the important message might be bu
 
 Support teams can set reminders for customers and let urgent contacts through after hours. Notification rules work without an AI model.
 
-The tray icon changes when a new alert arrives. Left-click it to see the panel. Right-click it for settings, a manual check, pause controls or **Quit**. Closing Settings keeps the tray app running.
+O!o! starts in the notification area without opening an empty panel. The tray icon changes when a new alert arrives. Left-click it to see the panel. Right-click it for settings, a manual check, pause controls, **About** or **Quit**. Closing Settings keeps the tray app running.
 
 ## Install on Windows
 
 1. Use Windows x64 with the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Save the standalone EXE to a permanent folder. There is no setup wizard.
-2. The alpha is unsigned. In PowerShell, run `Get-FileHash .\O-o-1.0-Alpha-2-windows-x64.exe -Algorithm SHA256` and compare the result with the release checksum. Windows may show a publisher warning. Follow your device’s security policy.
+2. The alpha is unsigned. In PowerShell, run `Get-FileHash .\O-o-1.0-Alpha-2-Update-1-windows-x64.exe -Algorithm SHA256` and compare the result with the release checksum. Windows may show a publisher warning. Follow your device’s security policy.
 3. Run the EXE. Look for the eyes in the notification area, including the hidden icons menu. Right-click **O!o! → Settings**, then select **Inbox → Test VIP** to check local alerts.
 
-When upgrading, quit your previous copy first. To remove the app, turn off **Start at login**, quit from the tray and remove the executable. Settings and credentials are stored separately.
+When upgrading, quit your previous copy first. Update 1 still displays `1.0.0-alpha.2` in **About**. Use the filename and checksum to identify this build. To remove the app, turn off **Start at login**, quit from the tray and remove the executable. Settings and credentials are stored separately.
 
 ## Set up notifications
 
-- **General → Language** switches between English (default), Українська, Français and Русский. Existing language choices are preserved. Use the information button in the window header for **About**.
+- **General → Language** starts in English regardless of the Windows language. Choose English, Українська, Français or Русский to save your preference for future launches. Click outside the list, press **Esc** or press **Tab** to dismiss it without changing the language.
+- **About** in the tray menu shows the running version, a description and contact details. Drag the header to move the popup. The information button in Settings shows the same details. Press **Esc** or click **×** to close.
 - **Services** enables each app. Start with **Auto** and allow Windows notifications in Windows Settings and in each messaging client. The first scan is quiet. Try **Check now** after a real message arrives.
 - **Inbox** lets you star a sender, classify them as normal or ignore them. Marking a message read only acknowledges it in O!o! Opening a service may open its main window.
 - **Contacts** supports exact, substring and regular expression rules. Choose **VIP only** to filter other senders or **Quiet + VIP** to keep ordinary alerts in the inbox without sounding a reminder. Sender rules need a name or address. A badge count alone cannot identify a contact.
@@ -41,6 +42,17 @@ For local inference, use a locally installed model in Ollama. The assistant also
 4. **Ctrl+Enter** inserts the draft. **Ctrl+Shift+Enter** translates and inserts it. **Esc** closes the language menu or cancels the editor. Check the conversation and wording in the receiving app before sending.
 
 O!o! uses the clipboard to insert text. Keep the same conversation open and save important clipboard contents first. See [privacy and local data](#privacy-and-local-data).
+
+### If Ollama is unavailable
+
+When Windows blocks the default local port `11434`, O!o! can run its own temporary Ollama process. This applies only when AI is enabled, Ollama is selected and the server address is `http://127.0.0.1:11434` or `http://localhost:11434`. O!o! uses the existing installation in `%LOCALAPPDATA%\Programs\Ollama` and a free loopback port. Your saved address and Windows environment stay unchanged. Disabling AI, changing providers or choosing **Quit** stops that process. A custom server address is always used as entered.
+
+Keep your draft open. You can still dictate with TinyASR or press **Ctrl+Enter** to insert your text without translation. Once the server responds, select **Retry analysis** next to the error. The draft stays in place.
+
+1. Check the server address in **Settings → AI** and refresh the model list. If you manage Ollama yourself, append `/api/tags` to its address in a browser on the same PC to view installed models. Enter only the base address in O!o!.
+2. If Ollama cannot start, check `%LOCALAPPDATA%\Ollama\server.log` for a port binding error. In PowerShell, run `netsh interface ipv4 show excludedportrange protocol=tcp` to see which ports Windows has reserved.
+3. If the port is reserved, choose a free port outside those ranges. For a temporary test, quit Ollama and run `$env:OLLAMA_HOST = '127.0.0.1:21434'` followed by `ollama serve` in the same PowerShell window. Set O!o! to `http://127.0.0.1:21434` and refresh the model list. Keep the terminal open during the test.
+4. To keep the new port, stop the temporary server and [set OLLAMA_HOST for your Windows user](https://docs.ollama.com/faq#how-do-i-configure-ollama-server) before restarting Ollama. Update any other clients that still point to the old port.
 
 ## Dictate a reply
 

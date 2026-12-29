@@ -1,5 +1,6 @@
 import { Bell, Clock, Play, SlidersHorizontal, Volume2 } from 'lucide-react';
-import { getTranslations, languageOf, LANGUAGES, SOUND_OPTIONS } from '@shared/i18n';
+import { getTranslations, languageOf, SOUND_OPTIONS } from '@shared/i18n';
+import { LanguageSelect } from './LanguageSelect';
 import type {
   Language,
   NotificationPreferences,
@@ -27,14 +28,7 @@ export function SettingsTab({ prefs, onChange }: SettingsTabProps) {
   return (
     <div className="tab-stack">
       <section className="panel">
-        <label className="s-row">
-          <span>{t.language}</span>
-          <select className="select locale-select" value={lang} onChange={(e) => patch({ language: languageOf(e.target.value) })}>
-            {Object.entries(LANGUAGES).map(([code, name]) => (
-              <option key={code} value={code} lang={code}>{name}</option>
-            ))}
-          </select>
-        </label>
+        <LanguageSelect label={t.language} value={lang} onChange={(language) => patch({ language })} />
       </section>
       {/* 1. Sound & Alerts */}
       <section className="panel">

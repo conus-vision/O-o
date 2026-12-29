@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   Info,
   Bell,
@@ -38,8 +39,9 @@ import { SettingsTab } from './components/SettingsTab';
 
 type TabId = 'inbox' | 'contacts' | 'messengers' | 'ai' | 'settings';
 
-export function App() {
+export function App({ aboutOnly = false }: { aboutOnly?: boolean }) {
   const [snapshot, setSnapshot] = useState<AppStateSnapshot | null>(null);
+  const [startupError, setStartupError] = useState<string | null>(null);
   const [aboutOpen, setAboutOpen] = useState(false);
   const [tab, setTab] = useState<TabId>('inbox');
   const [refreshing, setRefreshing] = useState(false);
@@ -56,9 +58,7 @@ export function App() {
         const initial = await api.getState();
         if (mounted) setSnapshot(initial);
       } catch (err) {
-        if (mounted) {
-          setErrorBanner(String(err));
-        }
+        if (mounted) setStartupError(String(err));
       }
 
       if (mounted && api.isTauriRuntime()) {
@@ -66,6 +66,8 @@ export function App() {
           if (mounted) setSnapshot(next);
         });
         if (!mounted) return unlistenState();
+        // Only the settings webview owns notification playback.
+        if (aboutOnly) return;
         unlistenAlert = await api.subscribeAlert((alert) => {
           if (mounted) playAlertSound(alert.soundId, alert.volume);
         });
@@ -80,7 +82,7 @@ export function App() {
       unlistenState?.();
       unlistenAlert?.();
     };
-  }, []);
+  }, [aboutOnly]);
 
   useEffect(() => {
     const theme = snapshot?.config.preferences.theme ?? 'dark';
@@ -237,13 +239,17 @@ export function App() {
     return (
       <div className="app-loading">
         <div className="loading-title">O!o!</div>
-        {errorBanner && <div className="error-banner">{errorBanner}</div>}
+        {startupError && <div className="error-banner">{startupError}</div>}
       </div>
     );
   }
 
   const lang = languageOf(snapshot.config.preferences.language);
   const t = getTranslations(lang);
+  if (aboutOnly) {
+    return <AboutDialog t={t} version={snapshot.appVersion} standalone
+      onClose={() => void getCurrentWindow().close()} />;
+  }
   const prefs = snapshot.config.preferences;
   const isPermPaused = prefs.notificationsPaused;
   const timedMs =
@@ -470,7 +476,7 @@ export function App() {
           />
         )}
       </main>
-      {aboutOpen && <AboutDialog t={t} onClose={() => setAboutOpen(false)} />}
+      {aboutOpen && <AboutDialog t={t} version={snapshot.appVersion} onClose={() => setAboutOpen(false)} />}
     </div>
   );
 }

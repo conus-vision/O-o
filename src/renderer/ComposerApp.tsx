@@ -100,7 +100,7 @@ export function ComposerApp() {
   const [session, setSession] = useState<ComposerSessionPayload | null>(null);
   const [analysis, setAnalysis] = useState<ContextAnalysisResult | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
-  const [analyzeError, setAnalyzeError] = useState<string | null>(null);
+  const [analyzeError, setAnalyzeError] = useState<{ message: string; forceVision: boolean } | null>(null);
 
   // Translation view toggle: global + per-message local overrides
   const [globalShowTranslation, setGlobalShowTranslation] = useState(true);
@@ -181,7 +181,7 @@ export function ComposerApp() {
       setGlobalShowTranslation(res.needsTranslation);
     } catch (err) {
       if (seq !== analyzeSeqRef.current) return;
-      setAnalyzeError(String(err));
+      setAnalyzeError({ message: String(err), forceVision });
       // Fallback: display raw captured text as a single clean readable block
       if (sess.rawContext.trim()) {
         const merged = sess.rawContext
@@ -727,13 +727,15 @@ export function ComposerApp() {
           )}
 
           {analyzeError && (
-            <div className="c-inline-err">
-              <span>{analyzeError}</span>
+            <div className="c-inline-err" role="alert">
+              <span>{analyzeError.message}</span>
               {session && (
                 <button
                   type="button"
                   className="c-retry-btn"
-                  onClick={() => void runAnalysis(session, nativeLang)}
+                  title={t.retryAnalysis}
+                  aria-label={t.retryAnalysis}
+                  onClick={() => void runAnalysis(session, nativeLang, analyzeError.forceVision)}
                 >
                   <RefreshCw size={11} />
                 </button>

@@ -37,9 +37,11 @@ pub fn language_display_name(code: &str) -> &str {
 }
 
 fn is_local_url(url: &str) -> bool {
-    reqwest::Url::parse(url).is_ok_and(|u| {
-        matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
-    })
+    reqwest::Url::parse(url).is_ok_and(|url| is_loopback(&url))
+}
+
+fn is_loopback(url: &reqwest::Url) -> bool {
+    matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
 }
 
 fn build_http_client(local: bool, timeout_secs: u64) -> Result<reqwest::Client, String> {
@@ -62,18 +64,59 @@ struct OllamaModelInfo {
     name: String,
 }
 
+fn ollama_request_error(error: reqwest::Error) -> String {
+    let lang = crate::models::ui_language();
+    if error.is_builder() {
+        return lang.text(
+            "Check the Ollama URL in AI settings. Include http:// or https://.",
+            "Перевірте адресу Ollama у налаштуваннях ШІ. Вкажіть http:// або https://.",
+            "Vérifiez l’URL d’Ollama dans les paramètres IA. Indiquez http:// ou https://.",
+            "Проверьте адрес Ollama в настройках AI. Укажите http:// или https://.",
+        ).to_string();
+    }
+    if error.is_timeout() {
+        return lang.text(
+            "Ollama timed out. Wait for the server and model to load, then retry.",
+            "Час очікування Ollama минув. Дочекайтеся завантаження сервера й моделі та повторіть запит.",
+            "Délai dépassé. Attendez le chargement d’Ollama et du modèle, puis réessayez.",
+            "Ollama не ответила вовремя. Дождитесь загрузки сервера и модели и повторите запрос.",
+        ).to_string();
+    }
+    if error.is_decode() {
+        return lang.text(
+            "Invalid Ollama response. Check the server URL in AI settings.",
+            "Некоректна відповідь Ollama. Перевірте адресу сервера в налаштуваннях ШІ.",
+            "Réponse Ollama non valide. Vérifiez l’URL du serveur dans les paramètres IA.",
+            "Неверный формат ответа Ollama. Проверьте адрес сервера в настройках AI.",
+        ).to_string();
+    }
+    // Show only the origin, even if the configured URL contains credentials or a query.
+    if let Some(url) = error.url().filter(|url| error.is_connect() && is_loopback(url)) {
+        let address = url.origin().ascii_serialization();
+        return local_format!(lang,
+            "Ollama is unavailable at {address}. Start Ollama and check the port in AI settings.",
+            "Ollama недоступна за адресою {address}. Запустіть Ollama й перевірте порт у налаштуваннях ШІ.",
+            "Ollama est inaccessible à l’adresse {address}. Lancez Ollama et vérifiez le port dans les paramètres IA.",
+            "Ollama недоступна по адресу {address}. Запустите Ollama и проверьте порт в настройках AI.");
+    }
+    lang.text(
+        "Could not reach Ollama. Check the server address and connection, then retry.",
+        "Не вдалося зв’язатися з Ollama. Перевірте адресу сервера й з’єднання та повторіть запит.",
+        "Impossible de joindre Ollama. Vérifiez l’adresse du serveur et la connexion, puis réessayez.",
+        "Не удалось связаться с Ollama. Проверьте адрес сервера и соединение, затем повторите запрос.",
+    ).to_string()
+}
+
 pub async fn fetch_ollama_models(base_url: &str) -> Result<Vec<String>, String> {
     let url = format!("{}/api/tags", base_url.trim().trim_end_matches('/'));
-    let client = build_http_client(is_local_url(&url), 6)?;
+    // Local Ollama may still be discovering GPUs immediately after startup.
+    let local = is_local_url(&url);
+    let client = build_http_client(local, if local { 15 } else { 6 })?;
     let resp = client
         .get(&url)
         .send()
         .await
-        .map_err(|e| local_format!(crate::models::ui_language(),
-                "Could not connect to Ollama ({url}): {e}",
-                "Не вдалося підключитися до Ollama ({url}): {e}",
-                "Impossible de se connecter à Ollama ({url}): {e}",
-                "Не удалось подключиться к Ollama ({url}): {e}"))?;
+        .map_err(ollama_request_error)?;
 
     if !resp.status().is_success() {
         return Err(local_format!(crate::models::ui_language(),
@@ -83,14 +126,7 @@ pub async fn fetch_ollama_models(base_url: &str) -> Result<Vec<String>, String> 
                 "Ollama вернула статус {}", resp.status()));
     }
 
-    let parsed: OllamaTagsResp = resp
-        .json()
-        .await
-        .map_err(|e| local_format!(crate::models::ui_language(),
-                "Invalid Ollama /api/tags response: {e}",
-                "Некоректна відповідь Ollama /api/tags: {e}",
-                "Réponse Ollama /api/tags non valide: {e}",
-                "Ошибка ответа Ollama /api/tags: {e}"))?;
+    let parsed: OllamaTagsResp = resp.json().await.map_err(ollama_request_error)?;
 
     let mut chat_models = Vec::new();
     let mut embed_models = Vec::new();
@@ -159,11 +195,7 @@ async fn call_ollama(
         .json(&make_body(true))
         .send()
         .await
-        .map_err(|e| local_format!(crate::models::ui_language(),
-                "Ollama request failed: {e}",
-                "Помилка запиту до Ollama: {e}",
-                "Échec de la requête Ollama: {e}",
-                "Ошибка запроса к Ollama: {e}"))?;
+        .map_err(ollama_request_error)?;
 
     // Retry without `think` flag if an older Ollama version rejects it
     if resp.status().as_u16() == 400 {
@@ -174,11 +206,7 @@ async fn call_ollama(
                 .json(&make_body(false))
                 .send()
                 .await
-                .map_err(|e| local_format!(crate::models::ui_language(),
-                "Ollama request failed: {e}",
-                "Помилка запиту до Ollama: {e}",
-                "Échec de la requête Ollama: {e}",
-                "Ошибка запроса к Ollama: {e}"))?;
+                .map_err(ollama_request_error)?;
         } else {
             return Err(format!("Ollama 400: {err_txt}"));
         }
@@ -190,14 +218,7 @@ async fn call_ollama(
         return Err(format!("Ollama {status}: {err_txt}"));
     }
 
-    let v: Value = resp
-        .json()
-        .await
-        .map_err(|e| local_format!(crate::models::ui_language(),
-                "Invalid Ollama JSON: {e}",
-                "Некоректний JSON Ollama: {e}",
-                "JSON Ollama non valide: {e}",
-                "Ошибка JSON Ollama: {e}"))?;
+    let v: Value = resp.json().await.map_err(ollama_request_error)?;
     v.pointer("/message/content")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
@@ -1363,6 +1384,31 @@ mod tests {
         assert_eq!(message_language("UA").as_deref(), Some("uk"));
         assert_eq!(message_language("unknown"), None);
         assert_eq!(message_language("??"), None);
+    }
+
+    #[tokio::test]
+    async fn unreachable_ollama_reports_the_port_without_private_url_parts() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let cfg = AiConfig {
+            ollama_url: format!("http://user:secret@{addr}/private"),
+            ..AiConfig::default()
+        };
+        let tags = fetch_ollama_models(&cfg.ollama_url).await.unwrap_err();
+        let chat = call_ollama(&cfg, "", "ping", None, false, 1).await.unwrap_err();
+        assert_eq!(tags, chat);
+        assert!(tags.contains(&format!("http://{addr}")), "{tags}");
+        assert!(!tags.contains("secret"));
+        assert!(!tags.contains("private"));
+        assert!(!tags.contains("error sending request"));
+    }
+
+    #[tokio::test]
+    async fn invalid_ollama_address_does_not_expose_the_configured_url() {
+        let error = fetch_ollama_models("not a url/secret").await.unwrap_err();
+        assert!(error.contains("http://"));
+        assert!(!error.contains("secret"));
     }
 
     #[tokio::test]

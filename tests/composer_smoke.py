@@ -31,8 +31,8 @@ const state = {
 const callbacks = [], listeners = {};
 window.pending = { analyze: [], autocomplete: [], submit: [], cancel: [], models: [], writes: [] };
 let session = null;
-window.openChat = (id, draftText = '', rawContext = '') => {
-  session = id && { sessionId: id, draftText, rawContext, captureMethod: 'uia', appTitle: id };
+window.openChat = (id, draftText = '', rawContext = '', hasScreenshot = false) => {
+  session = id && { sessionId: id, draftText, rawContext, captureMethod: 'uia', appTitle: id, hasScreenshot };
   listeners['o-o://composer']({payload: null});
 };
 window.auto = enabled => {
@@ -159,6 +159,32 @@ def exercise(page, url):
     run("pending.analyze[2].resolve(analyzed('de'))")
     advance(1000)
     assert run("pending.autocomplete.length") == count
+
+    # An offline model must not destroy the draft or make the chat unreadable.
+    run("openChat('offline', 'Draft', 'Hello', true)")
+    expect(editor).to_have_value("Draft")
+    run("pending.analyze.at(-1).reject('Ollama is unavailable at http://127.0.0.1:11434')")
+    expect(page.get_by_role("alert")).to_contain_text("11434")
+    expect(page.locator(".c-msg-body")).to_have_text("Hello")
+    editor.fill("Draft edited offline")
+    page.get_by_role("button", name="Retry analysis").click()
+    assert run("pending.analyze.length") == 5
+    assert run("pending.analyze.at(-1).args.sessionId") == "offline"
+    assert not run("pending.analyze.at(-1).args.forceVision")
+    run("pending.analyze.at(-1).resolve(analyzed('en'))")
+    expect(page.get_by_role("alert")).to_have_count(0)
+    expect(editor).to_have_value("Draft edited offline")
+    expect(page.locator(".c-msg-body")).to_have_text("Hello")
+
+    # An explicit vision request should retry in the same mode.
+    page.get_by_title("Scan chat region via Vision LLM").click()
+    run("pending.analyze.at(-1).reject('Ollama timed out')")
+    page.get_by_role("button", name="Retry analysis").click()
+    assert run("pending.analyze.length") == 7
+    assert run("pending.analyze.at(-1).args.forceVision")
+    run("pending.analyze.at(-1).resolve(analyzed('en'))")
+    expect(page.get_by_role("alert")).to_have_count(0)
+    expect(editor).to_have_value("Draft edited offline")
 
     # A late discovery response must not switch back to the previous URL or model.
     page.goto(url)

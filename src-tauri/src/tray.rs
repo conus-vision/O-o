@@ -1,7 +1,7 @@
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::models::{AppStateSnapshot, TrayStatus};
 
@@ -180,12 +180,64 @@ pub fn build_tooltip(snapshot: &AppStateSnapshot) -> String {
     }
 }
 
+fn reveal_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    let _ = window.unminimize();
+    window.show()?;
+    window.set_focus()
+}
+
 pub fn show_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
+        let _ = reveal_window(&win);
     }
+}
+
+fn about_label(lang: crate::models::Language) -> &'static str {
+    lang.text("About", "Про програму", "À propos", "О программе")
+}
+
+fn create_about_window(app: &AppHandle) -> tauri::Result<()> {
+    let url = WebviewUrl::App("index.html?view=about".into());
+    let label = about_label(crate::models::ui_language());
+    let mut builder = WebviewWindowBuilder::new(app, "about", url)
+        .title(format!("O!o! — {label}"))
+        .inner_size(368.0, 248.0)
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
+        .resizable(false)
+        .maximizable(false)
+        .minimizable(false)
+        .center()
+        .visible(false)
+        .focused(false);
+    // WebView2 shares one browser process per profile. Its startup arguments must match.
+    if let Some(args) = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == "main")
+        .and_then(|window| window.additional_browser_args.as_deref())
+    {
+        builder = builder.additional_browser_args(args);
+    }
+    let window = builder.build()?;
+    reveal_window(&window)
+}
+
+pub fn show_about_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("about") {
+        let _ = reveal_window(&window);
+        return;
+    }
+    // WebView2 creation must run outside the Windows menu callback.
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(err) = create_about_window(&app) {
+            eprintln!("Unable to open About: {err}");
+        }
+    });
 }
 
 pub fn build_tray_menu(app: &AppHandle, lang: crate::models::Language) -> tauri::Result<Menu<tauri::Wry>> {
@@ -233,6 +285,7 @@ pub fn build_tray_menu(app: &AppHandle, lang: crate::models::Language) -> tauri:
         None::<&str>,
     )?;
     let sep2 = PredefinedMenuItem::separator(app)?;
+    let about_item = MenuItem::with_id(app, "about", about_label(lang), true, None::<&str>)?;
     let quit_item = MenuItem::with_id(
         app,
         "quit",
@@ -252,12 +305,16 @@ pub fn build_tray_menu(app: &AppHandle, lang: crate::models::Language) -> tauri:
             &pause_forever_item,
             &resume_item,
             &sep2,
+            &about_item,
             &quit_item,
         ],
     )
 }
 
 fn localize_titles(app: &AppHandle, lang: crate::models::Language) {
+    if let Some(win) = app.get_webview_window("about") {
+        let _ = win.set_title(&format!("O!o! — {}", about_label(lang)));
+    }
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.set_title(lang.text("O!o! — Settings", "O!o! — Налаштування", "O!o! — Paramètres", "O!o! — Настройки"));
     }

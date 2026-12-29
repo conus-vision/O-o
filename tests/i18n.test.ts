@@ -12,8 +12,8 @@ describe('interface languages', () => {
     const t = getTranslations(languageOf(code));
     expect(Object.keys(t).sort()).toEqual(Object.keys(TRANSLATIONS.en).sort());
     for (const value of Object.values(t)) expect(value.trim()).not.toBe('');
-    expect(t.createdBy).toContain('Conus Vision');
-    expect(t.createdBy).toContain('2026');
+    expect(t.description).toContain('O!o!');
+    expect(t.studio).toBeTruthy();
     expect(t.author).toBeTruthy();
   });
 

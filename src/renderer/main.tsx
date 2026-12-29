@@ -10,7 +10,7 @@ const view =
     ? new URLSearchParams(window.location.search).get('view')
     : null;
 
-if (view === 'popup') {
+if (view === 'popup' || view === 'about') {
   document.documentElement.classList.add('popup-mode');
 } else if (view === 'composer') {
   document.documentElement.classList.add('composer-mode');
@@ -18,6 +18,6 @@ if (view === 'popup') {
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    {view === 'popup' ? <PopupApp /> : view === 'composer' ? <ComposerApp /> : <App />}
+    {view === 'popup' ? <PopupApp /> : view === 'composer' ? <ComposerApp /> : <App aboutOnly={view === 'about'} />}
   </StrictMode>
 );
