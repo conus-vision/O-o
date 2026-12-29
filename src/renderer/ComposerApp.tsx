@@ -1,5 +1,5 @@
 import { getTranslations, languageOf } from '@shared/i18n';
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronUp,
@@ -8,9 +8,11 @@ import {
   Eye,
   Languages,
   Loader2,
+  Mic,
   RefreshCw,
   Send,
   Sparkles,
+  Square,
   X,
 } from 'lucide-react';
 import { AI_LANGUAGES, getLanguageShort, getLanguageLabel } from '@shared/languages';
@@ -21,6 +23,8 @@ import type {
   ContextAnalysisResult,
 } from '@shared/types';
 import * as api from './api/tauriClient';
+import { insertDictation, packs } from './audio/dictation';
+import { useDictation } from './audio/useDictation';
 
 const URL_REGEX =
   /((?:https?|bgps|btps|htps|htpps):\/\/[^\s<>()]+|\bwww\.[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/[^\s<>()]*)?|\b(?:[a-z0-9-]+\.)+(?:com|org|net|io|ai|dev|app|co|me|ua|ru|de|pl|uk|edu|gov|gg|tv|info|biz)(?:\/[^\s<>()]*)?)/gi;
@@ -105,13 +109,16 @@ export function ComposerApp() {
 
   // Compose & Ghost Autocomplete state
   const [draft, setDraft] = useState('');
+  const voice = useDictation();
+  const cancelVoice = voice.cancel;
+  const [spokenLanguage, setSpokenLanguage] = useState<string | null>(null);
   const [caretAtEnd, setCaretAtEnd] = useState(true);
   const [suggestions, setSuggestions] = useState<string[]>([]);
   const [suggestionIdx, setSuggestionIdx] = useState(0);
   const [loadingSuggest, setLoadingSuggest] = useState(false);
 
   // Target language for "Submit with translation"
-  const [targetLang, setTargetLang] = useState('en');
+  const [manualTarget, setManualTarget] = useState<string | null>(null);
   const [langMenuOpen, setLangMenuOpen] = useState(false);
   const [submitting, setSubmitting] = useState<'plain' | 'translate' | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -123,16 +130,16 @@ export function ComposerApp() {
   const acSeqRef = useRef(0);
   const analyzeSeqRef = useRef(0);
   const lastSessionIdRef = useRef<string | null>(null);
-  const nativeLangRef = useRef('en');
+  const pullSeqRef = useRef(0);
 
   const uiLang = languageOf(snapshot?.config.preferences.language);
   const t = getTranslations(uiLang);
   const aiCfg = snapshot?.config.ai;
   const aiStatus = snapshot?.aiStatus;
   const nativeLang = (aiCfg?.nativeLanguage ?? 'en').toLowerCase();
-  nativeLangRef.current = nativeLang;
+  const voiceLang = spokenLanguage ?? (Object.hasOwn(packs, nativeLang) ? nativeLang : uiLang);
   const enterBehavior = aiCfg?.enterBehavior ?? 'newline';
-  const autocompleteEnabled = aiCfg?.autocompleteEnabled ?? true;
+  const autocompleteEnabled = Boolean(aiCfg?.enabled && aiCfg.autocompleteEnabled);
   const autocompleteDelay = aiCfg?.autocompleteDelayMs ?? 420;
 
   const focusEditorAtEnd = useCallback((textLen?: number) => {
@@ -146,9 +153,10 @@ export function ComposerApp() {
     });
   }, []);
 
-  const runAnalysis = useCallback(async (sess: ComposerSessionPayload, forceVision = false) => {
+  const runAnalysis = useCallback(async (
+    sess: ComposerSessionPayload, curNative: string, forceVision = false
+  ) => {
     const seq = ++analyzeSeqRef.current;
-    const curNative = nativeLangRef.current;
     setAnalyzing(true);
     setAnalyzeError(null);
 
@@ -163,7 +171,6 @@ export function ComposerApp() {
           needsTranslation: false,
           messages: [],
         });
-        setAnalyzing(false);
         return;
       }
       const res = await api.composerAnalyze(sess.sessionId, forceVision);
@@ -172,11 +179,6 @@ export function ComposerApp() {
       setLocalOverrides({});
       setSelectedMsgId(null);
       setGlobalShowTranslation(res.needsTranslation);
-      if (res.detectedLanguage && res.detectedLanguage !== curNative) {
-        setTargetLang(res.detectedLanguage);
-      } else {
-        setTargetLang(curNative === 'en' ? 'ru' : 'en');
-      }
     } catch (err) {
       if (seq !== analyzeSeqRef.current) return;
       setAnalyzeError(String(err));
@@ -203,90 +205,79 @@ export function ComposerApp() {
   }, []);
 
   const activateSession = useCallback(
-    (payload: ComposerSessionPayload) => {
-      if (lastSessionIdRef.current === payload.sessionId) return;
-      lastSessionIdRef.current = payload.sessionId;
+    (payload: ComposerSessionPayload | null, native = 'en') => {
+      const id = payload?.sessionId ?? null;
+      if (lastSessionIdRef.current === id) return;
+      cancelVoice();
+      setSpokenLanguage(null);
+      lastSessionIdRef.current = id;
+      ++pullSeqRef.current;
+      ++acSeqRef.current;
+      ++analyzeSeqRef.current;
       if (debounceRef.current !== null) {
         window.clearTimeout(debounceRef.current);
         debounceRef.current = null;
       }
-      acSeqRef.current += 1;
       setSession(payload);
       setAnalysis(null);
+      setAnalyzing(false);
       setAnalyzeError(null);
       setSubmitError(null);
       setSubmitting(null);
+      setManualTarget(null);
       setLangMenuOpen(false);
       setLocalOverrides({});
       setSelectedMsgId(null);
       setGlobalShowTranslation(true);
-      setDraft(payload.draftText ?? '');
+      // Textarea selection indices use LF even when Windows supplies CRLF.
+      setDraft((payload?.draftText ?? '').replace(/\r\n?/g, '\n'));
       setSuggestions([]);
       setSuggestionIdx(0);
       setLoadingSuggest(false);
-      focusEditorAtEnd((payload.draftText ?? '').length);
-      void runAnalysis(payload, false);
+      setCaretAtEnd(true);
+      if (payload) {
+        focusEditorAtEnd(payload.draftText.length);
+        void runAnalysis(payload, native);
+      }
     },
-    [focusEditorAtEnd, runAnalysis]
+    [focusEditorAtEnd, runAnalysis, cancelVoice]
   );
 
-  // Initialize state, pull any pending session, & listen for new Composer sessions from hotkey
+  // Focus and native events may arrive out of order. Read the current session by ID.
   useEffect(() => {
     let mounted = true;
     let unlistenState: (() => void) | undefined;
     let unlistenComposer: (() => void) | undefined;
 
     const pullSession = async () => {
-      if (!api.isTauriRuntime()) return;
+      if (!mounted || !api.isTauriRuntime()) return;
+      const seq = ++pullSeqRef.current;
       try {
-        const st = await api.getState();
-        if (mounted) {
-          nativeLangRef.current = (st.config.ai?.nativeLanguage ?? 'en').toLowerCase();
-          setSnapshot(st);
-        }
-        const pending = await api.getComposerSession();
-        if (mounted && pending) {
-          activateSession(pending);
-        }
+        const [st, pending] = await Promise.all([api.getState(), api.getComposerSession()]);
+        if (!mounted || seq !== pullSeqRef.current) return;
+        setSnapshot(st);
+        activateSession(pending, (st.config.ai?.nativeLanguage ?? 'en').toLowerCase());
       } catch {
-        // Ignore
+        // A later focus or native event will retry the snapshot.
       }
     };
 
     async function init() {
+      if (!api.isTauriRuntime()) return;
+      unlistenState = await api.subscribeState((next) => {
+        if (mounted) setSnapshot(next);
+      });
+      if (!mounted) return unlistenState();
+      unlistenComposer = await api.subscribeComposer(pullSession);
+      if (!mounted) return unlistenComposer();
       await pullSession();
-
-      if (mounted && api.isTauriRuntime()) {
-        unlistenState = await api.subscribeState((next) => {
-          if (mounted) setSnapshot(next);
-        });
-        if (!mounted) return unlistenState();
-        unlistenComposer = await api.subscribeComposer((payload) => {
-          if (!mounted) return;
-          void api.getState().then((st) => {
-            if (mounted) {
-              nativeLangRef.current = (st.config.ai?.nativeLanguage ?? 'en').toLowerCase();
-              setSnapshot(st);
-            }
-          });
-          activateSession(payload);
-        });
-        if (!mounted) unlistenComposer();
-      }
     }
 
-    const onWindowFocus = () => {
-      void pullSession();
-    };
-    window.addEventListener('focus', onWindowFocus);
-
-    void init();
+    window.addEventListener('focus', pullSession);
+    void init().catch(pullSession);
     return () => {
       mounted = false;
-      window.removeEventListener('focus', onWindowFocus);
-      if (debounceRef.current !== null) {
-        window.clearTimeout(debounceRef.current);
-      }
+      window.removeEventListener('focus', pullSession);
       unlistenState?.();
       unlistenComposer?.();
     };
@@ -322,90 +313,69 @@ export function ComposerApp() {
     [messages]
   );
 
-  // Request AI autocomplete suggestions (3-4 variants in one call)
-  const triggerAutocomplete = useCallback(
-    async (
-      currentDraft: string,
-      currentMsgs: CapturedMessage[],
-      currentTarget: string,
-      replyTo: CapturedMessage | null
-    ) => {
-      if (!autocompleteEnabled || !session) return;
-      const seq = ++acSeqRef.current;
-      setLoadingSuggest(true);
-      try {
-        const res = await api.composerAutocomplete(
-          currentMsgs,
-          currentDraft,
-          currentTarget,
-          replyTo
-        );
-        if (seq !== acSeqRef.current) return;
-        setSuggestions(res.suggestions);
-        setSuggestionIdx(0);
-      } catch {
-        if (seq !== acSeqRef.current) return;
-        setSuggestions([]);
-      } finally {
-        if (seq === acSeqRef.current) {
-          setLoadingSuggest(false);
-        }
-      }
-    },
-    [autocompleteEnabled, session]
-  );
+  const targetLang = manualTarget ?? selectedMessage?.detectedLang ?? analysis?.detectedLanguage ?? nativeLang;
+  const canSuggest = Boolean(session && autocompleteEnabled && !submitting && !analyzing && caretAtEnd && !voice.busy);
 
-  // Debounced autocomplete whenever draft, messages, or selected reply target changes
-  useEffect(() => {
-    if (!session || !autocompleteEnabled || submitting || analyzing) return;
+  const triggerAutocomplete = useCallback(async () => {
+    if (!canSuggest || !session || lastSessionIdRef.current !== session.sessionId) return;
     if (debounceRef.current !== null) {
       window.clearTimeout(debounceRef.current);
+      debounceRef.current = null;
     }
-    const delay = draft.trim().length === 0 ? 150 : Math.max(180, autocompleteDelay);
-    debounceRef.current = window.setTimeout(() => {
-      void triggerAutocomplete(draft, messages, targetLang, selectedMessage);
-    }, delay);
+    const seq = ++acSeqRef.current;
+    setLoadingSuggest(true);
+    try {
+      const res = await api.composerAutocomplete(
+        session.sessionId, messages, draft, targetLang, selectedMessage
+      );
+      if (seq !== acSeqRef.current) return;
+      setSuggestions(res.suggestions);
+      setSuggestionIdx(0);
+    } catch {
+      if (seq === acSeqRef.current) setSuggestions([]);
+    } finally {
+      if (seq === acSeqRef.current) setLoadingSuggest(false);
+    }
+  }, [canSuggest, session, messages, draft, targetLang, selectedMessage]);
 
+  // Invalidate in-flight results as soon as the input changes, even during debounce.
+  useLayoutEffect(() => {
+    setSuggestions([]);
+    setSuggestionIdx(0);
+    setLoadingSuggest(false);
+    if (canSuggest && (draft.trim() || messages.length)) {
+      const delay = draft.trim().length === 0 ? 150 : Math.max(180, autocompleteDelay);
+      debounceRef.current = window.setTimeout(triggerAutocomplete, delay);
+    }
     return () => {
+      ++acSeqRef.current;
       if (debounceRef.current !== null) {
         window.clearTimeout(debounceRef.current);
         debounceRef.current = null;
       }
     };
-  }, [
-    session,
-    draft,
-    messages,
-    selectedMessage,
-    targetLang,
-    autocompleteEnabled,
-    autocompleteDelay,
-    submitting,
-    analyzing,
-    triggerAutocomplete,
-  ]);
+  }, [canSuggest, draft, messages, autocompleteDelay, triggerAutocomplete]);
 
   const activeSuggestion =
-    suggestions.length > 0 ? suggestions[suggestionIdx % suggestions.length] ?? '' : '';
+    canSuggest && suggestions.length > 0 ? suggestions[suggestionIdx % suggestions.length] ?? '' : '';
 
-  const handleCancel = useCallback(() => {
-    if (debounceRef.current !== null) {
-      window.clearTimeout(debounceRef.current);
+  const handleCancel = useCallback(async () => {
+    const id = lastSessionIdRef.current;
+    if (!id) return;
+    cancelVoice();
+    if (debounceRef.current !== null) window.clearTimeout(debounceRef.current);
+    try {
+      if (api.isTauriRuntime()) await api.composerCancel(id);
+      if (lastSessionIdRef.current === id) activateSession(null);
+    } catch (err) {
+      if (lastSessionIdRef.current === id) setSubmitError(String(err));
     }
-    setLangMenuOpen(false);
-    setSubmitting(null);
-    if (api.isTauriRuntime()) {
-      void api.composerCancel();
-    }
-  }, []);
+  }, [activateSession, cancelVoice]);
 
   const handleSubmit = useCallback(
     async (withTranslate: boolean) => {
-      if (!session || submitting) return;
-      if (!draft.trim()) return;
-      if (debounceRef.current !== null) {
-        window.clearTimeout(debounceRef.current);
-      }
+      if (!session || submitting || voice.busy || !draft.trim()) return;
+      if (withTranslate && analyzing && !manualTarget) return;
       setSubmitting(withTranslate ? 'translate' : 'plain');
       setSubmitError(null);
       setLangMenuOpen(false);
@@ -417,22 +387,26 @@ export function ComposerApp() {
           messages,
           selectedMessage
         );
-        setSubmitting(null);
+        if (lastSessionIdRef.current === session.sessionId) activateSession(null);
       } catch (err) {
+        if (lastSessionIdRef.current !== session.sessionId) return;
         setSubmitError(String(err));
         setSubmitting(null);
       }
     },
-    [session, submitting, draft, targetLang, messages, selectedMessage]
+    [session, submitting, voice.busy, draft, analyzing, manualTarget, targetLang, messages, selectedMessage, activateSession]
   );
 
   // Global Escape handler
   useEffect(() => {
     const onWinKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !e.isComposing) {
         e.preventDefault();
         if (langMenuOpen) {
           setLangMenuOpen(false);
+        } else if (voice.busy) {
+          cancelVoice();
+          textareaRef.current?.focus();
         } else {
           handleCancel();
         }
@@ -440,7 +414,7 @@ export function ComposerApp() {
     };
     window.addEventListener('keydown', onWinKey);
     return () => window.removeEventListener('keydown', onWinKey);
-  }, [handleCancel, langMenuOpen]);
+  }, [handleCancel, langMenuOpen, cancelVoice, voice.busy]);
 
   const acceptSuggestion = () => {
     if (!activeSuggestion) return;
@@ -457,9 +431,11 @@ export function ComposerApp() {
   };
 
   const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    // Tab -> accept inline autocomplete suggestion
+    if (e.nativeEvent.isComposing || submitting) return;
+    // Only accept the suggestion while its full suffix is visible at the caret.
     if (e.key === 'Tab' && !e.ctrlKey && !e.altKey && !e.shiftKey) {
-      if (activeSuggestion) {
+      const ta = e.currentTarget;
+      if (activeSuggestion && ta.selectionStart === draft.length && ta.selectionEnd === draft.length) {
         e.preventDefault();
         acceptSuggestion();
       }
@@ -534,14 +510,7 @@ export function ComposerApp() {
     if (sel && sel.toString().trim().length > 0) {
       return;
     }
-    setSelectedMsgId((prev) => {
-      const next = prev === msg.id ? null : msg.id;
-      if (next && msg.detectedLang && msg.detectedLang !== nativeLang) {
-        setTargetLang(msg.detectedLang);
-      }
-      return next;
-    });
-    setSuggestions([]);
+    setSelectedMsgId(selectedMsgId === msg.id ? null : msg.id);
     focusEditorAtEnd();
   };
 
@@ -553,12 +522,34 @@ export function ComposerApp() {
     }
   };
 
+  if (!session) return null;
+
+  const startVoice = (download: boolean) => {
+    const editor = textareaRef.current;
+    if (!editor || submitting) return;
+    const { selectionStart, selectionEnd } = editor;
+    setLangMenuOpen(false);
+    setSubmitError(null);
+    setSpokenLanguage(voiceLang);
+    voice.start(voiceLang, download, text => {
+      if (lastSessionIdRef.current !== session.sessionId) return;
+      const next = insertDictation(draft, selectionStart, selectionEnd, text, voiceLang);
+      setDraft(next.draft);
+      window.requestAnimationFrame(() => {
+        if (lastSessionIdRef.current !== session.sessionId) return;
+        editor.focus();
+        editor.setSelectionRange(next.caret, next.caret);
+        syncCaretAndScroll(editor);
+      });
+    });
+  };
+
   const methodBadge =
-    session?.captureMethod === 'uia'
+    session.captureMethod === 'uia'
       ? 'UIA'
-      : session?.captureMethod === 'windows_ocr'
+      : session.captureMethod === 'windows_ocr'
         ? 'OCR'
-        : session?.captureMethod === 'vision_llm'
+        : session.captureMethod === 'vision_llm'
           ? 'Vision'
           : null;
 
@@ -640,7 +631,7 @@ export function ComposerApp() {
                 title={
                   t.scanChat
                 }
-                onClick={() => session && void runAnalysis(session, true)}
+                onClick={() => void runAnalysis(session, nativeLang, true)}
               >
                 <Eye size={13} />
               </button>
@@ -742,7 +733,7 @@ export function ComposerApp() {
                 <button
                   type="button"
                   className="c-retry-btn"
-                  onClick={() => void runAnalysis(session, false)}
+                  onClick={() => void runAnalysis(session, nativeLang)}
                 >
                   <RefreshCw size={11} />
                 </button>
@@ -767,6 +758,7 @@ export function ComposerApp() {
               ref={textareaRef}
               className="c-editor-input"
               value={draft}
+              readOnly={submitting !== null || voice.busy}
               spellCheck={false}
               placeholder={
                 caretAtEnd && activeSuggestion
@@ -786,49 +778,67 @@ export function ComposerApp() {
 
           {/* Autocomplete status & cycling bar */}
           <div className="c-ac-bar">
-            <div className="c-ac-left">
-              {selectedMessage && (
-                <button
-                  type="button"
-                  className="c-target-chip"
-                  title={t.clearSelection}
-                  onClick={() => {
-                    setSelectedMsgId(null);
-                    setSuggestions([]);
-                    focusEditorAtEnd();
-                  }}
-                >
-                  <CornerDownRight size={10} />
-                  <span>
-                    {selectedMessage.sender ||
-                      (selectedMessage.translated || selectedMessage.original).slice(0, 22)}
+            {voice.busy ? (
+              <div className="c-voice-status">
+                {voice.phase === 'recording' ? (
+                  <>
+                    <span className="c-rec-time">{Math.floor(voice.seconds / 60)}:{String(voice.seconds % 60).padStart(2, '0')}</span>
+                    <span className="c-voice-preview">{voice.preview.length > 64 ? '…' + voice.preview.slice(-64) : voice.preview || t.voiceListening}</span>
+                  </>
+                ) : (
+                  <span role="status">
+                    {voice.phase === 'confirm' ? t.voiceConfirm.replace('{mb}', String(voice.mb))
+                      : voice.phase === 'downloading' ? t.voiceDownloading
+                      : voice.phase === 'permission' ? t.voicePermission
+                      : voice.phase === 'finishing' ? t.voiceFinishing : t.voicePreparing}
                   </span>
-                  <X size={10} />
-                </button>
-              )}
-              {loadingSuggest ? (
-                <span className="c-ac-hint">
-                  <Loader2 size={11} className="spin" />
-                  {t.generating}
-                </span>
-              ) : suggestions.length > 0 ? (
-                <span className="c-ac-hint">
-                  <Sparkles size={11} className="c-ac-spark" />
-                  <kbd>Tab</kbd> {t.accept}
-                  <span className="c-ac-sep">·</span>
-                  <kbd>Ctrl+↑/↓</kbd>{' '}
-                  <span className="c-ac-idx">
-                    {(suggestionIdx % suggestions.length) + 1}/{suggestions.length}
+                )}
+              </div>
+            ) : (
+              <div className="c-ac-left">
+                {selectedMessage && (
+                  <button
+                    type="button"
+                    className="c-target-chip"
+                    title={t.clearSelection}
+                    onClick={() => {
+                      setSelectedMsgId(null);
+                      setSuggestions([]);
+                      focusEditorAtEnd();
+                    }}
+                  >
+                    <CornerDownRight size={10} />
+                    <span>
+                      {selectedMessage.sender ||
+                        (selectedMessage.translated || selectedMessage.original).slice(0, 22)}
+                    </span>
+                    <X size={10} />
+                  </button>
+                )}
+                {loadingSuggest ? (
+                  <span className="c-ac-hint">
+                    <Loader2 size={11} className="spin" />
+                    {t.generating}
                   </span>
-                </span>
-              ) : (
-                <span className="c-ac-hint c-ac-muted">
-                  {autocompleteEnabled
-                    ? t.ready
-                    : t.autocompleteOff}
-                </span>
-              )}
-            </div>
+                ) : suggestions.length > 0 ? (
+                  <span className="c-ac-hint">
+                    <Sparkles size={11} className="c-ac-spark" />
+                    <kbd>Tab</kbd> {t.accept}
+                    <span className="c-ac-sep">·</span>
+                    <kbd>Ctrl+↑/↓</kbd>{' '}
+                    <span className="c-ac-idx">
+                      {(suggestionIdx % suggestions.length) + 1}/{suggestions.length}
+                    </span>
+                  </span>
+                ) : (
+                  <span className="c-ac-hint c-ac-muted">
+                    {autocompleteEnabled
+                      ? t.ready
+                      : t.autocompleteOff}
+                  </span>
+                )}
+              </div>
+            )}
 
             <div className="c-ac-controls">
               {suggestions.length > 1 && (
@@ -851,22 +861,59 @@ export function ComposerApp() {
                   </button>
                 </>
               )}
-              {autocompleteEnabled && (
+              {autocompleteEnabled && !voice.busy && (
                 <button
                   type="button"
                   className="c-mini-btn"
-                  disabled={loadingSuggest}
+                  disabled={loadingSuggest || !canSuggest}
                   title={t.regenerateSuggestions}
-                  onClick={() =>
-                    void triggerAutocomplete(draft, messages, targetLang, selectedMessage)
-                  }
+                  onClick={() => void triggerAutocomplete()}
                 >
                   <RefreshCw size={11} className={loadingSuggest ? 'spin' : ''} />
                 </button>
               )}
+              {!voice.busy ? (
+                <div className="c-voice">
+                  <button type="button" className="c-btn c-btn-plain" disabled={!!submitting}
+                    onClick={() => startVoice(false)} title={t.voiceStart}>
+                    <Mic size={14} /> {t.voiceStart}
+                  </button>
+                  <label className="c-voice-lang" title={t.voiceLanguage}>
+                    {getLanguageShort(voiceLang)} <ChevronDown size={11} aria-hidden />
+                    <select aria-label={t.voiceLanguage} value={voiceLang} disabled={!!submitting}
+                      onChange={e => { cancelVoice(); setSpokenLanguage(e.target.value); }}>
+                      {AI_LANGUAGES.map(l => (
+                        <option key={l.code} value={l.code}>{l.short} · {getLanguageLabel(l.code, uiLang)}</option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              ) : (
+                <>
+                  {voice.phase === 'confirm' && (
+                    <button type="button" className="c-btn c-btn-translate" onClick={() => startVoice(true)}>
+                      {t.voiceDownload}
+                    </button>
+                  )}
+                  {voice.phase === 'recording' && (
+                    <button type="button" className="c-btn c-voice-stop" onClick={voice.stop}>
+                      <Square size={11} fill="currentColor" /> {t.voiceStop}
+                    </button>
+                  )}
+                  <button type="button" className="c-btn c-btn-plain" title="Esc" onClick={() => cancelVoice()}>
+                    {t.cancel}
+                  </button>
+                </>
+              )}
             </div>
           </div>
 
+          {voice.notice && (
+            <div className={voice.notice === 'voiceInstalled' ? 'c-voice-ready' : 'c-inline-err'} role="status">
+              {t[voice.notice]}
+              <button type="button" className="c-mini-btn" aria-label={t.close} onClick={() => cancelVoice()}><X size={12} /></button>
+            </div>
+          )}
           {submitError && <div className="c-inline-err">{submitError}</div>}
 
           {/* Footer: shortcuts + Submit + Submit with translation (+ target language badge) */}
@@ -881,7 +928,7 @@ export function ComposerApp() {
               <button
                 type="button"
                 className="c-btn c-btn-plain"
-                disabled={!draft.trim() || submitting !== null}
+                disabled={!draft.trim() || submitting !== null || voice.busy}
                 title={enterBehavior === 'submit' ? 'Enter' : 'Ctrl+Enter'}
                 onClick={() => void handleSubmit(false)}
               >
@@ -897,7 +944,7 @@ export function ComposerApp() {
                 <button
                   type="button"
                   className="c-btn c-btn-translate"
-                  disabled={!draft.trim() || submitting !== null}
+                  disabled={!draft.trim() || submitting !== null || voice.busy || (analyzing && !manualTarget)}
                   title="Ctrl+Shift+Enter"
                   onClick={() => void handleSubmit(true)}
                 >
@@ -915,6 +962,7 @@ export function ComposerApp() {
                   <button
                     type="button"
                     className="c-lang-badge-btn"
+                    disabled={voice.busy || !!submitting}
                     title={t.target}
                     onClick={() => setLangMenuOpen((v) => !v)}
                   >
@@ -932,7 +980,7 @@ export function ComposerApp() {
                             targetLang === l.code ? 'c-lang-menu-item-active' : ''
                           }`}
                           onClick={() => {
-                            setTargetLang(l.code);
+                            setManualTarget(l.code);
                             setLangMenuOpen(false);
                           }}
                         >

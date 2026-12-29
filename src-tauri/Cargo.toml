@@ -1,6 +1,6 @@
 [package]
 name = "o-o"
-version = "1.0.0-alpha.1"
+version = "1.0.0-alpha.2"
 description = "O!o! — Universal unread message notifier"
 authors = ["Volodymyr Moskvin"]
 homepage = "https://o-o.conus.vision/"

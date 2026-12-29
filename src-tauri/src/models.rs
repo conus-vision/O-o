@@ -530,7 +530,7 @@ pub enum EnterBehavior {
     Submit,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiConfig {
     #[serde(default = "default_true")]

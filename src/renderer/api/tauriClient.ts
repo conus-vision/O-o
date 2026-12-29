@@ -180,10 +180,8 @@ export async function subscribePopup(
   return listen<PopupEventPayload>(EVENT_POPUP, (event) => handler(event.payload));
 }
 
-export async function subscribeComposer(
-  handler: (payload: ComposerSessionPayload) => void
-): Promise<UnlistenFn> {
-  return listen<ComposerSessionPayload>(EVENT_COMPOSER, (event) => handler(event.payload));
+export async function subscribeComposer(handler: () => void): Promise<UnlistenFn> {
+  return listen<void>(EVENT_COMPOSER, handler);
 }
 
 export async function updateAiConfig(ai: AiConfig): Promise<AppStateSnapshot> {
@@ -231,12 +229,14 @@ export async function composerAnalyze(
 }
 
 export async function composerAutocomplete(
+  sessionId: string,
   messages: CapturedMessage[],
   draft: string,
   targetLang: string,
   replyTo: CapturedMessage | null = null
 ): Promise<AutocompleteResult> {
   return invoke<AutocompleteResult>('composer_autocomplete', {
+    sessionId,
     messages,
     replyTo,
     draft,
@@ -260,6 +260,6 @@ export async function composerSubmit(
   });
 }
 
-export async function composerCancel(): Promise<void> {
-  return invoke<void>('composer_cancel');
+export async function composerCancel(sessionId: string): Promise<void> {
+  return invoke<void>('composer_cancel', { sessionId });
 }

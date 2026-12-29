@@ -171,27 +171,43 @@ impl NotificationEngine {
     }
 
     pub fn update_config(&mut self, next: AppConfig) {
-        self.ai_status = Self::default_ai_status(&next);
+        if self.config.ai != next.ai || self.config.preferences.language != next.preferences.language {
+            self.ai_status = Self::default_ai_status(&next);
+        }
         self.config = next;
         self.reevaluate_all();
+    }
+
+    // Re-evaluation can remove unread items. Only run it after persistence
+    // succeeds, while the caller still holds the engine lock.
+    pub fn edit_config(
+        &mut self,
+        edit: impl FnOnce(&mut AppConfig),
+        save: impl FnOnce(&AppConfig) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut next = self.config.clone();
+        edit(&mut next);
+        save(&next)?;
+        self.update_config(next);
+        Ok(())
     }
 
     pub fn update_ai_status(&mut self, status: AiStatus) {
         self.ai_status = status;
     }
+}
 
+impl AppConfig {
     pub fn upsert_rule(&mut self, rule: ContactRule) {
-        if let Some(existing) = self.config.rules.iter_mut().find(|r| r.id == rule.id) {
+        if let Some(existing) = self.rules.iter_mut().find(|r| r.id == rule.id) {
             *existing = rule;
         } else {
-            self.config.rules.insert(0, rule);
+            self.rules.insert(0, rule);
         }
-        self.reevaluate_all();
     }
 
     pub fn delete_rule(&mut self, rule_id: &str) {
-        self.config.rules.retain(|r| r.id != rule_id);
-        self.reevaluate_all();
+        self.rules.retain(|r| r.id != rule_id);
     }
 
     pub fn delete_rules(&mut self, rule_ids: &[String]) {
@@ -199,8 +215,7 @@ impl NotificationEngine {
             return;
         }
         let id_set: HashSet<&str> = rule_ids.iter().map(String::as_str).collect();
-        self.config.rules.retain(|r| !id_set.contains(r.id.as_str()));
-        self.reevaluate_all();
+        self.rules.retain(|r| !id_set.contains(r.id.as_str()));
     }
 
     pub fn move_rules_role(&mut self, rule_ids: &[String], role: ContactRuleRole) {
@@ -208,7 +223,7 @@ impl NotificationEngine {
             return;
         }
         let id_set: HashSet<&str> = rule_ids.iter().map(String::as_str).collect();
-        for rule in &mut self.config.rules {
+        for rule in &mut self.rules {
             if id_set.contains(rule.id.as_str()) {
                 rule.role = role;
                 if role != ContactRuleRole::Vip {
@@ -217,9 +232,10 @@ impl NotificationEngine {
                 }
             }
         }
-        self.reevaluate_all();
     }
+}
 
+impl NotificationEngine {
     pub fn mark_all_tray_seen(&mut self) -> bool {
         let mut changed = false;
         for item in self.items.values_mut() {
@@ -783,6 +799,34 @@ mod tests {
     }
 
     #[test]
+    fn rejected_config_does_not_drop_unread_items_or_change_pause() {
+        let mut engine = NotificationEngine::new(AppConfig::default(), "test".into());
+        engine.push_event(make_raw(
+            "unread", MessengerId::Telegram, SourceKind::Webhook, "Sam", 1,
+            Utc::now().timestamp_millis(),
+        ));
+        assert_eq!(engine.snapshot().summary.total_unread, 1);
+        let result = engine.edit_config(
+            |next| {
+                next.messengers.telegram.enabled = false;
+                next.preferences.notifications_paused = true;
+            },
+            |next| {
+                assert!(!next.messengers.telegram.enabled);
+                Err("disk full".into())
+            },
+        );
+        assert!(result.is_err());
+        assert!(engine.config.messengers.telegram.enabled);
+        assert!(!engine.config.preferences.notifications_paused);
+        assert_eq!(engine.snapshot().summary.total_unread, 1);
+    }
+
+    fn edit(engine: &mut NotificationEngine, update: impl FnOnce(&mut AppConfig)) {
+        engine.edit_config(update, |_| Ok(())).unwrap();
+    }
+
+    #[test]
     fn rule_changes_reevaluate_active_items_and_tray_status() {
         let mut cfg = AppConfig::default();
         cfg.preferences.filter_mode = FilterMode::OnlyVip;
@@ -801,7 +845,7 @@ mod tests {
         assert_eq!(engine.snapshot().tray_status, TrayStatus::Idle);
 
         // Add VIP rule for Мария -> item becomes VIP and active
-        engine.upsert_rule(ContactRule {
+        edit(&mut engine, |cfg| cfg.upsert_rule(ContactRule {
             id: "r-vip".to_string(),
             name_pattern: "Мария".to_string(),
             messenger: "any".to_string(),
@@ -811,14 +855,14 @@ mod tests {
             custom_repeat_minutes: Some(2),
             enabled: true,
             created_at: now,
-        });
+        }));
         let snap = engine.snapshot();
         assert_eq!(snap.summary.total_unread, 1);
         assert_eq!(snap.summary.vip_unread, 1);
         assert_eq!(snap.tray_status, TrayStatus::Vip);
 
         // Delete VIP rule -> drops back to 0 in OnlyVip mode
-        engine.delete_rule("r-vip");
+        edit(&mut engine, |cfg| cfg.delete_rule("r-vip"));
         assert_eq!(engine.snapshot().summary.total_unread, 0);
     }
 
@@ -973,7 +1017,7 @@ mod tests {
         assert_eq!(snap2.tray_status, TrayStatus::Idle);
 
         // Bulk rule creation, move to another group, and bulk delete
-        engine.upsert_rule(ContactRule {
+        edit(&mut engine, |cfg| cfg.upsert_rule(ContactRule {
             id: "r1".to_string(),
             name_pattern: "Мария".to_string(),
             messenger: "telegram".to_string(),
@@ -983,8 +1027,8 @@ mod tests {
             custom_repeat_minutes: None,
             enabled: true,
             created_at: now,
-        });
-        engine.upsert_rule(ContactRule {
+        }));
+        edit(&mut engine, |cfg| cfg.upsert_rule(ContactRule {
             id: "r2".to_string(),
             name_pattern: "Олег".to_string(),
             messenger: "any".to_string(),
@@ -994,16 +1038,17 @@ mod tests {
             custom_repeat_minutes: None,
             enabled: true,
             created_at: now,
-        });
+        }));
 
         assert!(engine.snapshot().items[0].is_normal);
-        engine.move_rules_role(&["r1".to_string(), "r2".to_string()], ContactRuleRole::Vip);
+        let ids = ["r1".to_string(), "r2".to_string()];
+        edit(&mut engine, |cfg| cfg.move_rules_role(&ids, ContactRuleRole::Vip));
         let snap3 = engine.snapshot();
         assert!(snap3.items[0].is_vip);
         assert!(!snap3.items[0].is_normal);
         assert!(snap3.config.rules.iter().all(|r| r.role == ContactRuleRole::Vip));
 
-        engine.delete_rules(&["r1".to_string(), "r2".to_string()]);
+        edit(&mut engine, |cfg| cfg.delete_rules(&ids));
         let snap4 = engine.snapshot();
         assert!(snap4.config.rules.is_empty());
         assert!(!snap4.items[0].is_vip);

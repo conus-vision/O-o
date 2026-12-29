@@ -1,8 +1,10 @@
-# O!o! — Windows tray alerts and AI replies with Ollama
+# O!o! — Windows tray alerts, voice typing and AI replies
 
-**O!o! 1.0 Alpha** brings unread alerts from WhatsApp, Viber, Telegram, Microsoft Teams and Gmail to the Windows system tray. Star important contacts, set quiet hours and give VIPs a separate sound. When a message needs an answer, **AI Composer** can translate the conversation, suggest endings as you type and insert a translated draft into the original chat.
+**O!o! 1.0 Alpha 2** brings unread alerts from WhatsApp, Viber, Telegram, Microsoft Teams and Gmail to the Windows system tray. Star important contacts, set quiet hours and give VIPs a separate sound. In **AI Composer** you can [dictate a reply](#dictate-a-reply) on your PC, edit it and translate it before inserting it in the chat.
 
-[Download Windows x64 EXE](https://github.com/conus-vision/O-o/releases/download/v1.0.0-alpha.1/O-o-1.0-Alpha-windows-x64.exe) · [Release notes and SHA-256](https://github.com/conus-vision/O-o/releases/tag/v1.0.0-alpha.1) · [Watch the 40-second demo](https://github.com/conus-vision/O-o/releases/download/v1.0.0-alpha.1/O-o-1.0-Alpha-demo.mp4) · [Report an issue](https://github.com/conus-vision/O-o/issues)
+[Как надиктовать ответ по-русски](docs/dictation-ru.md) · [Website](https://o-o.conus.vision/) · [Changes in Alpha 2](docs/alpha-review.md#alpha-2)
+
+[Download Windows x64 EXE](https://github.com/conus-vision/O-o/releases/download/v1.0.0-alpha.2/O-o-1.0-Alpha-2-windows-x64.exe) · [Release notes and SHA-256](https://github.com/conus-vision/O-o/releases/tag/v1.0.0-alpha.2) · [Watch the 40-second demo](https://github.com/conus-vision/O-o/releases/download/v1.0.0-alpha.1/O-o-1.0-Alpha-demo.mp4) · [Report an issue](https://github.com/conus-vision/O-o/issues)
 
 ## Who is it for?
 
@@ -15,7 +17,7 @@ The tray icon changes when a new alert arrives. Left-click it to see the panel. 
 ## Install on Windows
 
 1. Use Windows x64 with the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Save the standalone EXE to a permanent folder. There is no setup wizard.
-2. The alpha is unsigned. In PowerShell, run `Get-FileHash .\O-o-1.0-Alpha-windows-x64.exe -Algorithm SHA256` and compare the result with the release checksum. Windows may show a publisher warning. Follow your device’s security policy.
+2. The alpha is unsigned. In PowerShell, run `Get-FileHash .\O-o-1.0-Alpha-2-windows-x64.exe -Algorithm SHA256` and compare the result with the release checksum. Windows may show a publisher warning. Follow your device’s security policy.
 3. Run the EXE. Look for the eyes in the notification area, including the hidden icons menu. Right-click **O!o! → Settings**, then select **Inbox → Test VIP** to check local alerts.
 
 When upgrading, quit your previous copy first. To remove the app, turn off **Start at login**, quit from the tray and remove the executable. Settings and credentials are stored separately.
@@ -35,10 +37,25 @@ For local inference, use a locally installed model in Ollama. The assistant also
 
 1. Start Ollama with a chat model installed. In **Settings → AI**, enable the assistant, choose Ollama, check the server URL (normally `http://127.0.0.1:11434`) and select the model. Choose your writing language and enable autocomplete.
 2. Focus a message field in your chat app and press **Ctrl+Alt+Shift+Enter**. O!o! opens an editor over the original window. Click an incoming message to reply to it. Check the selected output language next to the translation button.
-3. Type your reply. Use **Ctrl+↑** or **Ctrl+↓** to cycle suggestions and **Tab** to accept the visible continuation at the end of the draft.
+3. Type or dictate your reply. Use **Ctrl+↑** or **Ctrl+↓** to cycle suggestions and **Tab** to accept the visible continuation at the end of the draft.
 4. **Ctrl+Enter** inserts the draft. **Ctrl+Shift+Enter** translates and inserts it. **Esc** closes the language menu or cancels the editor. Check the conversation and wording in the receiving app before sending.
 
 O!o! uses the clipboard to insert text. Keep the same conversation open and save important clipboard contents first. See [privacy and local data](#privacy-and-local-data).
+
+## Dictate a reply
+
+Enable the assistant under **Settings → AI**. Focus your chat input and press **Ctrl+Alt+Shift+Enter**. Speech recognition runs on your PC using [TinyASR](https://github.com/dkaraush/tinyasr). It works independently of the language model used for suggestions and translation. The linked Alpha 1 video shows the keyboard workflow.
+
+1. Choose the language you speak next to **Dictate**. It defaults to your writing language each time you open the editor. The language next to **Translate and insert** controls the output separately.
+2. Click **Dictate**. If prompted, click **Download** to get the required files from GitHub (about 35–42 MB on first use). Once ready, click **Dictate** again. Allow microphone access and wait for the timer.
+3. Speak for up to 90 seconds. **Stop** adds the final transcript at the caret or replaces your selection. **Esc** or **Cancel** during dictation discards the recording and keeps the original draft. Switching windows during recording also cancels it.
+4. Edit the text or dictate another segment. Use **Ctrl+Enter** to insert or **Ctrl+Shift+Enter** to translate and insert. Only send after checking the recipient and draft in the chat app.
+
+Choose one language per recording. English, Russian and Ukrainian share one pack. The other options are Czech, Dutch, French, German, Italian, Japanese, Korean, Mandarin Chinese (simplified script), Polish, Portuguese, Spanish and Turkish.
+
+O!o! checks the SHA-256 hashes of the engine, speech detector and language model before use. WebView2 caches the files for offline recognition. If Windows clears the cache, the app will offer to download them again. If setup fails, check free disk space, access to `raw.githubusercontent.com` and your WebView2 version. For microphone issues check the default input device and Windows microphone access for desktop apps.
+
+**Audio stays on the PC.** O!o! keeps microphone samples in memory only. After recognition, autocomplete can send the draft to your configured AI provider automatically. Translation can also send the text. For local processing, choose a local Ollama server. See [privacy and local data](#privacy-and-local-data).
 
 ## Where alerts come from
 
@@ -63,11 +80,12 @@ The AI composer can read text from the foreground app and use OCR. A chosen AI p
 
 ## Verification
 
-The author tested AI Composer with local Ollama. The demo illustrates the workflow using a fictional chat. The download above is the original 1.0 Alpha build.
+The author used the earlier composer with local Ollama. Alpha 2 tests use simulated chats and provider responses, real TinyASR models and synthetic speech in English, Russian, Ukrainian and French. See [test scope and remaining issues](docs/alpha-review.md).
 
 | Checked for this release | Still needs hands-on testing |
 | --- | --- |
-| TypeScript and production Vite build, 11 Vitest tests, 36 Rust tests, Windows x64 release build | Fresh Windows installations, WebView2 setup, autostart, sound, system tray and multi-monitor behavior |
+| TypeScript and production Vite build, 14 Vitest tests, 44 Rust tests | Fresh Windows installations, WebView2 setup, autostart, sound, system tray and multi-monitor behavior |
+| Chromium and Edge dictation with prerecorded speech, all 15 language sessions with silence, offline reuse, cache corruption, cancellation, microphone denial and late permissions | Physical microphones, native WebView2 permission prompts and recognition accuracy across languages, accents and noisy rooms |
 | Rule priority, quiet hours, VIP reminders, local acknowledgment, synthetic toast XML, SQLite notification data, badges and window counts | Live Windows clients, Phone Link, end-to-end delivery, startup permissions and real-world duplicate rates |
 | Authenticated webhook requests on loopback, token rotation, oversized request rejection, email parsing, AI response parsing and stale composer session rejection | Phone automation, Gmail, Teams, Telegram bots, online LLMs, real OCR accuracy and paste behavior in each chat client |
 | Main React UI in Chromium with simulated Tauri data, all five tabs, language changes and About in four languages | Native WebView2 usability with assistive technology and editorial review by native speakers |
@@ -94,6 +112,10 @@ Stop the development app before building. To create a standalone Windows executa
 npm run tauri:build -- --no-bundle
 ```
 
-The default output is `src-tauri/target/release/o-o.exe`. If another copy is running from that path, quit it or set a different `CARGO_TARGET_DIR` before building.
+The default output is `src-tauri/target/release/o-o.exe`. If another copy is running from that path, quit it or set a different `CARGO_TARGET_DIR` before building. See [browser tests](docs/alpha-review.md#alpha-2) for optional voice and composer checks.
+
+### Speech components
+
+The executable contains the integration code. On request it downloads the WebAssembly runtime and model files directly from [TinyASR revision 8bdecc4](https://github.com/dkaraush/tinyasr/tree/8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0). TinyASR and its models are provided under [GPL v3 or later](https://github.com/dkaraush/tinyasr/blob/8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0/LICENSE) with [additional app store permission](https://github.com/dkaraush/tinyasr/blob/8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0/LICENSE-EXCEPTION.md). See also [Silero VAD](https://github.com/snakers4/silero-vad) and [model attribution](https://huggingface.co/TelegramMessenger/TinyASR).
 
 Created by **Conus Vision**, 2026. Author **Volodymyr Moskvin**.

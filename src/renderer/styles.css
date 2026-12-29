@@ -2437,8 +2437,8 @@ html.composer-mode[data-theme='light'] #root {
   gap: 3px;
   padding: 1px 6px;
   border-radius: 3px;
-  background: var(--c-accent);
-  color: #ffffff;
+  background: var(--c-accent-bg);
+  color: var(--c-accent-text);
   font-size: 10px;
   font-weight: 600;
   user-select: none;
@@ -2675,7 +2675,51 @@ html.composer-mode[data-theme='light'] #root {
   display: inline-flex;
   align-items: center;
   gap: 3px;
+  flex-shrink: 0;
 }
+
+.c-voice, .c-voice-status, .c-voice-ready {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--c-text);
+}
+
+.c-voice { gap: 0; margin-left: 5px; }
+.c-voice .c-btn { border-radius: 5px 0 0 5px; }
+.c-voice-lang {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  border: 1px solid var(--c-border-strong);
+  border-left: 0;
+  border-radius: 0 5px 5px 0;
+  padding: 0 9px;
+  background: var(--c-surface);
+  color: var(--c-text);
+  font-size: 12px;
+}
+.c-voice-lang:focus-within { outline: 2px solid var(--c-accent); }
+.c-voice select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.c-voice-ready { padding: 5px 12px; justify-content: space-between; color: var(--c-ok); }
+.c-rec-time { color: var(--c-err); font-variant-numeric: tabular-nums; }
+.c-voice-preview { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.c-ac-controls .c-voice-stop { background: var(--c-err-bg); color: var(--c-err); }
+.c-ac-left, .c-ac-bar, .c-footer { flex-wrap: wrap; }
+.c-voice-status { flex: 1 1 240px; }
+.c-ac-controls { margin-left: auto; }
 
 .c-mini-btn {
   display: inline-flex;

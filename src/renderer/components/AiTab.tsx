@@ -1,5 +1,5 @@
 import { getTranslations } from '@shared/i18n';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
   CheckCircle2,
@@ -50,6 +50,7 @@ export function AiTab({ ai, lang, onUpdateAi, onSaveAiSecret }: AiTabProps) {
   const [ollamaModels, setOllamaModels] = useState<string[]>([]);
   const [loadingModels, setLoadingModels] = useState(false);
   const [modelsError, setModelsError] = useState<string | null>(null);
+  const modelsRequest = useRef(0);
 
   const [ocrLangs, setOcrLangs] = useState<string[]>([]);
   const [testing, setTesting] = useState(false);
@@ -99,29 +100,33 @@ export function AiTab({ ai, lang, onUpdateAi, onSaveAiSecret }: AiTabProps) {
     void api.listOcrLanguages().then(setOcrLangs).catch(() => {});
   }, []);
 
-  const loadOllamaModels = async (url = ai.ollamaUrl) => {
+  const loadOllamaModels = useCallback(async (url: string) => {
     if (!api.isTauriRuntime()) return;
+    const request = ++modelsRequest.current;
     setLoadingModels(true);
     setModelsError(null);
     try {
       const list = await api.fetchOllamaModels(url);
-      setOllamaModels(list);
-      if (list.length > 0 && !list.includes(ai.ollamaModel)) {
-        onUpdateAi({ ...ai, ollamaModel: list[0] });
-      }
+      // Discovery is read-only. A missing tag may still be a valid Ollama alias.
+      if (request === modelsRequest.current) setOllamaModels(list);
     } catch (err) {
-      setModelsError(String(err));
+      if (request === modelsRequest.current) setModelsError(String(err));
     } finally {
-      setLoadingModels(false);
+      if (request === modelsRequest.current) setLoadingModels(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    if (ai.provider === 'ollama' && ollamaModels.length === 0 && !modelsError) {
-      void loadOllamaModels(ai.ollamaUrl);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ai.provider]);
+    setOllamaModels([]);
+    setLoadingModels(false);
+    setModelsError(null);
+    if (ai.provider !== 'ollama' || !ai.ollamaUrl.trim()) return;
+    const timer = window.setTimeout(() => void loadOllamaModels(ai.ollamaUrl), 350);
+    return () => {
+      window.clearTimeout(timer);
+      ++modelsRequest.current;
+    };
+  }, [ai.provider, ai.ollamaUrl, loadOllamaModels]);
 
   const patch = (partial: Partial<AiConfig>) => {
     onUpdateAi({ ...ai, ...partial });
@@ -491,8 +496,8 @@ export function AiTab({ ai, lang, onUpdateAi, onSaveAiSecret }: AiTabProps) {
                   value={ai.ollamaModel}
                   onChange={(e) => patch({ ollamaModel: e.target.value })}
                 >
-                  {!ollamaModels.includes(ai.ollamaModel) && ai.ollamaModel && (
-                    <option value={ai.ollamaModel}>{ai.ollamaModel}</option>
+                  {!ollamaModels.includes(ai.ollamaModel) && (
+                    <option value={ai.ollamaModel}>{ai.ollamaModel || '—'}</option>
                   )}
                   {ollamaModels.map((m) => (
                     <option key={m} value={m}>

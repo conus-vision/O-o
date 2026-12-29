@@ -46,6 +46,20 @@ pub const EVENT_COMPOSER: &str = "o-o://composer";
 
 const POPUP_LOGICAL_WIDTH: f64 = 368.0;
 
+fn composer_hwnd(app: &AppHandle) -> isize {
+    #[cfg(target_os = "windows")]
+    {
+        app.get_webview_window("composer")
+            .and_then(|win| win.hwnd().ok())
+            .map_or(0, |hwnd| hwnd.0 as isize)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+        0
+    }
+}
+
 static POPUP_PENDING_REVEAL: AtomicBool = AtomicBool::new(false);
 static POPUP_PENDING_ACTIVATE: AtomicBool = AtomicBool::new(false);
 static POPUP_IS_ALERT_MODE: AtomicBool = AtomicBool::new(false);
@@ -194,25 +208,51 @@ struct ActiveComposerSession {
     payload: ComposerSessionPayload,
     target_hwnd: isize,
     screenshot_png_b64: Option<String>,
+    // Dropping this session interrupts pending provider calls, including translation retries.
+    lifetime: tokio::sync::watch::Sender<()>,
+}
+
+impl ActiveComposerSession {
+    fn image_for_analysis(&self, force_vision: bool) -> Option<&str> {
+        // Vision can be selected after UIA returns a short, incomplete hint.
+        if force_vision || self.payload.capture_method == "vision_llm" {
+            self.screenshot_png_b64.as_deref()
+        } else {
+            None
+        }
+    }
+}
+
+fn session_ended() -> String {
+    models::ui_language().text(
+        "This composer session has ended",
+        "Сеанс редактора завершено",
+        "Cette session de rédaction est terminée",
+        "Сеанс редактора завершён",
+    ).to_string()
 }
 
 fn require_session<'a>(
     active: &'a Option<ActiveComposerSession>,
     requested_id: &str,
 ) -> Result<&'a ActiveComposerSession, String> {
-    active.as_ref().filter(|s| s.payload.session_id == requested_id).ok_or_else(|| {
-        models::ui_language().text(
-            "This composer session has ended",
-            "Сеанс редактора завершено",
-            "Cette session de rédaction est terminée",
-            "Сеанс редактора завершён",
-        ).to_string()
-    })
+    active.as_ref().filter(|s| s.payload.session_id == requested_id).ok_or_else(session_ended)
 }
 
-#[test]
-fn cancelled_or_replaced_composer_cannot_supply_a_target() {
-    let active = Some(ActiveComposerSession {
+async fn during_session<T>(
+    mut lifetime: tokio::sync::watch::Receiver<()>,
+    request: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::select! {
+        biased;
+        _ = lifetime.changed() => Err(session_ended()),
+        result = request => result,
+    }
+}
+
+#[tokio::test]
+async fn cancelled_or_replaced_composer_cannot_supply_a_target() {
+    let mut active = Some(ActiveComposerSession {
         payload: ComposerSessionPayload {
             session_id: "new".into(), app_title: String::new(), capture_method: "none".into(),
             raw_context: String::new(), draft_text: String::new(), has_initial_draft: false,
@@ -220,10 +260,33 @@ fn cancelled_or_replaced_composer_cannot_supply_a_target() {
         },
         target_hwnd: 12,
         screenshot_png_b64: None,
+        lifetime: tokio::sync::watch::channel(()).0,
     });
     assert_eq!(require_session(&active, "new").unwrap().target_hwnd, 12);
     assert!(require_session(&active, "old").is_err());
-    assert!(require_session(&None, "new").is_err());
+    let lifetime = require_session(&active, "new").unwrap().lifetime.subscribe();
+    assert_eq!(during_session(lifetime.clone(), async { Ok(12) }).await.unwrap(), 12);
+    active.take();
+    assert!(require_session(&active, "new").is_err());
+    assert!(during_session(lifetime, async { Ok("late response") }).await.is_err());
+}
+
+#[test]
+fn vision_capture_includes_the_image_even_with_a_short_text_hint() {
+    let mut session = ActiveComposerSession {
+        payload: ComposerSessionPayload {
+            session_id: "vision".into(), app_title: String::new(), capture_method: "vision_llm".into(),
+            raw_context: "Hi".into(), draft_text: String::new(), has_initial_draft: false,
+            has_screenshot: true, ocr_warning: None,
+        },
+        target_hwnd: 1,
+        screenshot_png_b64: Some("image".into()),
+        lifetime: tokio::sync::watch::channel(()).0,
+    };
+    assert_eq!(session.image_for_analysis(false), Some("image"));
+    session.payload.capture_method = "uia".into();
+    assert_eq!(session.image_for_analysis(false), None);
+    assert_eq!(session.image_for_analysis(true), Some("image"));
 }
 
 struct SharedRuntime {
@@ -234,6 +297,7 @@ struct SharedRuntime {
     first_os_scan_done: AtomicBool,
     last_tray_status: Mutex<Option<TrayStatus>>,
     active_composer: Mutex<Option<ActiveComposerSession>>,
+    composer_transition: tokio::sync::Mutex<()>,
     hotkey_controller: Mutex<Option<composer_win::HotkeyController>>,
 }
 
@@ -249,8 +313,29 @@ impl SharedRuntime {
             first_os_scan_done: AtomicBool::new(false),
             last_tray_status: Mutex::new(None),
             active_composer: Mutex::new(None),
+            composer_transition: tokio::sync::Mutex::new(()),
             hotkey_controller: Mutex::new(None),
         }
+    }
+
+    fn edit_config(&self, edit: impl FnOnce(&mut models::AppConfig)) -> Result<(), String> {
+        self.engine.lock().unwrap().edit_config(edit, |next| self.store.save(next))
+    }
+
+    fn set_pause(&self, permanent: bool, until: Option<i64>) -> Result<(), String> {
+        self.edit_config(|next| {
+            next.preferences.notifications_paused = permanent;
+            next.preferences.snooze_until = until;
+        })
+    }
+
+    // The keyring is authoritative. Loading the app also refreshes these
+    // derived flags, so a secret change needs no second write to JSON.
+    fn refresh_secret_flags(&self) {
+        let mut engine = self.engine.lock().unwrap();
+        let mut next = engine.config.clone();
+        self.store.sync_secret_flags(&mut next);
+        engine.update_config(next);
     }
 
     fn ai_secret_key(provider: LlmProviderKind) -> Option<&'static str> {
@@ -269,6 +354,7 @@ impl SharedRuntime {
     fn hide_composer_window(&self, app: &AppHandle) {
         self.active_composer.lock().unwrap().take();
         self.hide_composer_view(app);
+        let _ = app.emit_to("composer", EVENT_COMPOSER, ());
     }
 
     fn hide_composer_view(&self, app: &AppHandle) {
@@ -309,26 +395,36 @@ impl SharedRuntime {
         let rt = Arc::clone(self);
         let handle = app.clone();
         tauri::async_runtime::spawn(async move {
+            // A repeated shortcut must not capture a second window during OCR or paste.
+            let Ok(_transition) = rt.composer_transition.try_lock() else { return };
+            if rt.active_composer.lock().unwrap().is_some() {
+                return;
+            }
             let ocr_mode = ai_cfg.ocr_mode;
             let always_ocr = ai_cfg.always_use_ocr;
             let native_lang = ai_cfg.native_language.clone();
+            let owner = composer_hwnd(&handle);
 
             let captured = tokio::task::spawn_blocking(move || {
-                composer_win::capture_active_window_context(ocr_mode, always_ocr, &native_lang)
+                composer_win::capture_active_window_context(owner, ocr_mode, always_ocr, &native_lang)
             })
             .await;
 
-            let Ok(cap) = captured else {
+            let Ok(Some(cap)) = captured else {
                 return;
             };
+            if rt.engine.lock().unwrap().config.ai != ai_cfg {
+                return;
+            }
+            let Some(win) = handle.get_webview_window("composer") else { return };
 
             let session_id = uuid::Uuid::new_v4().to_string();
             let has_screenshot = cap.screenshot_png_b64.is_some();
             let payload = ComposerSessionPayload {
-                session_id: session_id.clone(),
+                session_id,
                 app_title: cap.app_title,
                 capture_method: cap.capture_method,
-                raw_context: cap.raw_context.clone(),
+                raw_context: cap.raw_context,
                 draft_text: cap.draft_text,
                 has_initial_draft: cap.has_initial_draft,
                 has_screenshot,
@@ -336,29 +432,28 @@ impl SharedRuntime {
             };
 
             *rt.active_composer.lock().unwrap() = Some(ActiveComposerSession {
-                payload: payload.clone(),
+                payload,
                 target_hwnd: cap.target_hwnd,
                 screenshot_png_b64: cap.screenshot_png_b64,
+                lifetime: tokio::sync::watch::channel(()).0,
             });
 
             // Hide alert popup if visible so fullscreen composer sits cleanly on top
             hide_custom_popup(&handle);
 
-            if let Some(win) = handle.get_webview_window("composer") {
-                let (mx, my, mw, mh) = cap.monitor_rect;
-                #[cfg(target_os = "windows")]
-                if let Ok(hwnd) = win.hwnd() {
-                    composer_win::show_fullscreen_overlay(hwnd.0, mx, my, mw, mh);
-                    let _ = win.set_focus();
-                    let _ = handle.emit_to("composer", EVENT_COMPOSER, &payload);
-                    return;
-                }
-                let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(mx, my)));
-                let _ = win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(mw as u32, mh as u32)));
-                let _ = win.show();
+            let (mx, my, mw, mh) = cap.monitor_rect;
+            #[cfg(target_os = "windows")]
+            if let Ok(hwnd) = win.hwnd() {
+                composer_win::show_fullscreen_overlay(hwnd.0, mx, my, mw, mh);
                 let _ = win.set_focus();
-                let _ = handle.emit_to("composer", EVENT_COMPOSER, &payload);
+                let _ = handle.emit_to("composer", EVENT_COMPOSER, ());
+                return;
             }
+            let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(mx, my)));
+            let _ = win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(mw as u32, mh as u32)));
+            let _ = win.show();
+            let _ = win.set_focus();
+            let _ = handle.emit_to("composer", EVENT_COMPOSER, ());
         });
     }
 
@@ -421,7 +516,13 @@ impl SharedRuntime {
             NotificationEngine::default_ai_status(&cfg)
         };
 
-        self.engine.lock().unwrap().update_ai_status(next_status);
+        {
+            let mut engine = self.engine.lock().unwrap();
+            if engine.config.ai != *ai || engine.config.preferences.language != lang {
+                return;
+            }
+            engine.update_ai_status(next_status);
+        }
         self.emit_snapshot(app);
     }
 
@@ -972,12 +1073,7 @@ fn upsert_rule(
     if rule.created_at == 0 {
         rule.created_at = Utc::now().timestamp_millis();
     }
-    let updated_cfg = {
-        let mut eng = rt.engine.lock().unwrap();
-        eng.upsert_rule(rule);
-        eng.config.clone()
-    };
-    rt.store.save(&updated_cfg)?;
+    rt.edit_config(|cfg| cfg.upsert_rule(rule))?;
     Ok(rt.emit_snapshot(&app))
 }
 
@@ -987,12 +1083,7 @@ fn delete_rule(
     rt: State<'_, Arc<SharedRuntime>>,
     rule_id: String,
 ) -> Result<AppStateSnapshot, String> {
-    let updated_cfg = {
-        let mut eng = rt.engine.lock().unwrap();
-        eng.delete_rule(&rule_id);
-        eng.config.clone()
-    };
-    rt.store.save(&updated_cfg)?;
+    rt.edit_config(|cfg| cfg.delete_rule(&rule_id))?;
     Ok(rt.emit_snapshot(&app))
 }
 
@@ -1002,12 +1093,7 @@ fn delete_rules(
     rt: State<'_, Arc<SharedRuntime>>,
     rule_ids: Vec<String>,
 ) -> Result<AppStateSnapshot, String> {
-    let updated_cfg = {
-        let mut eng = rt.engine.lock().unwrap();
-        eng.delete_rules(&rule_ids);
-        eng.config.clone()
-    };
-    rt.store.save(&updated_cfg)?;
+    rt.edit_config(|cfg| cfg.delete_rules(&rule_ids))?;
     Ok(rt.emit_snapshot(&app))
 }
 
@@ -1018,12 +1104,7 @@ fn move_rules_role(
     rule_ids: Vec<String>,
     role: ContactRuleRole,
 ) -> Result<AppStateSnapshot, String> {
-    let updated_cfg = {
-        let mut eng = rt.engine.lock().unwrap();
-        eng.move_rules_role(&rule_ids, role);
-        eng.config.clone()
-    };
-    rt.store.save(&updated_cfg)?;
+    rt.edit_config(|cfg| cfg.move_rules_role(&rule_ids, role))?;
     Ok(rt.emit_snapshot(&app))
 }
 
@@ -1056,17 +1137,14 @@ fn quick_rule(
         enabled: true,
         created_at: Utc::now().timestamp_millis(),
     };
-    let updated_cfg = {
-        let mut eng = rt.engine.lock().unwrap();
+    rt.edit_config(|cfg| {
         // Remove conflicting rule with identical pattern+messenger
-        eng.config.rules.retain(|r| {
+        cfg.rules.retain(|r| {
             !(r.name_pattern.eq_ignore_ascii_case(&rule.name_pattern)
                 && r.messenger == rule.messenger)
         });
-        eng.upsert_rule(rule);
-        eng.config.clone()
-    };
-    rt.store.save(&updated_cfg)?;
+        cfg.upsert_rule(rule);
+    })?;
     Ok(rt.emit_snapshot(&app))
 }
 
@@ -1077,17 +1155,12 @@ fn update_messenger_settings(
     messenger: MessengerId,
     settings: MessengerSettings,
 ) -> Result<AppStateSnapshot, String> {
-    let updated_cfg = {
-        let mut eng = rt.engine.lock().unwrap();
-        let mut next = eng.config.clone();
+    rt.edit_config(|next| {
         if let Some(slot) = next.messengers.get_mut(messenger) {
             *slot = settings;
         }
-        rt.store.sync_secret_flags(&mut next);
-        eng.update_config(next.clone());
-        next
-    };
-    rt.store.save(&updated_cfg)?;
+        rt.store.sync_secret_flags(next);
+    })?;
     Ok(rt.emit_snapshot(&app))
 }
 
@@ -1099,14 +1172,7 @@ fn save_messenger_secret(
     secret: String,
 ) -> Result<AppStateSnapshot, String> {
     rt.store.set_secret(messenger, &secret)?;
-    let updated_cfg = {
-        let mut eng = rt.engine.lock().unwrap();
-        let mut next = eng.config.clone();
-        rt.store.sync_secret_flags(&mut next);
-        eng.update_config(next.clone());
-        next
-    };
-    rt.store.save(&updated_cfg)?;
+    rt.refresh_secret_flags();
     Ok(rt.emit_snapshot(&app))
 }
 
@@ -1214,15 +1280,7 @@ fn set_snooze(
     } else {
         minutes.map(|m| Utc::now().timestamp_millis() + (m as i64) * 60_000)
     };
-    let updated_cfg = {
-        let mut eng = rt.engine.lock().unwrap();
-        let mut next = eng.config.clone();
-        next.preferences.notifications_paused = is_perm;
-        next.preferences.snooze_until = until;
-        eng.update_config(next.clone());
-        next
-    };
-    rt.store.save(&updated_cfg)?;
+    rt.set_pause(is_perm, until)?;
     Ok(rt.emit_snapshot(&app))
 }
 
@@ -1358,16 +1416,18 @@ fn update_ai_config(
     if ai.enabled {
         composer_win::parse_hotkey_string(&ai.hotkey)?;
     }
-    let updated_cfg = {
+    {
         let mut eng = rt.engine.lock().unwrap();
         let mut next = eng.config.clone();
         next.ai = ai;
         rt.store.sync_secret_flags(&mut next);
+        rt.store.save(&next)?;
         ai = next.ai.clone();
-        eng.update_config(next.clone());
-        next
-    };
-    rt.store.save(&updated_cfg)?;
+        eng.update_config(next);
+    }
+    if !ai.enabled {
+        rt.hide_composer_window(&app);
+    }
     if let Some(ctrl) = rt.hotkey_controller.lock().unwrap().as_ref() {
         ctrl.update(ai.enabled, &ai.hotkey);
     }
@@ -1399,14 +1459,7 @@ fn save_ai_secret(
     let key = SharedRuntime::ai_secret_key(provider)
         .ok_or_else(|| "Ollama does not need an API key".to_string())?;
     rt.store.set_named_secret(key, &secret)?;
-    let updated_cfg = {
-        let mut eng = rt.engine.lock().unwrap();
-        let mut next = eng.config.clone();
-        rt.store.sync_secret_flags(&mut next);
-        eng.update_config(next.clone());
-        next
-    };
-    rt.store.save(&updated_cfg)?;
+    rt.refresh_secret_flags();
     Ok(rt.emit_snapshot(&app))
 }
 
@@ -1446,22 +1499,19 @@ async fn composer_analyze(
     let ai_cfg = rt.engine.lock().unwrap().config.ai.clone();
     let api_key = rt.get_ai_api_key(ai_cfg.provider);
 
-    let (raw_context, screenshot_b64) = {
+    let (raw_context, screenshot_b64, lifetime) = {
         let guard = rt.active_composer.lock().unwrap();
         let s = require_session(&guard, &session_id)?;
-        (s.payload.raw_context.clone(), s.screenshot_png_b64.clone())
+        (
+            s.payload.raw_context.clone(),
+            s.image_for_analysis(force_vision).map(str::to_owned),
+            s.lifetime.subscribe(),
+        )
     };
 
-    let use_vision = force_vision
-        || (ai_cfg.ocr_mode == crate::models::OcrMode::VisionLlm
-            && (raw_context.trim().is_empty() || ai_cfg.always_use_ocr));
-    let img_arg = if use_vision {
-        screenshot_b64.as_deref()
-    } else {
-        None
-    };
-
-    providers::llm::analyze_context(&ai_cfg, api_key.as_deref(), &raw_context, img_arg).await
+    during_session(lifetime, providers::llm::analyze_context(
+        &ai_cfg, api_key.as_deref(), &raw_context, screenshot_b64.as_deref(),
+    )).await
 }
 
 #[tauri::command]
@@ -1472,11 +1522,13 @@ fn open_external_url(url: String) -> Result<(), String> {
 #[tauri::command]
 async fn composer_autocomplete(
     rt: State<'_, Arc<SharedRuntime>>,
+    session_id: String,
     messages: Vec<CapturedMessage>,
     reply_to: Option<CapturedMessage>,
     draft: String,
     target_lang: String,
 ) -> Result<AutocompleteResult, String> {
+    let lifetime = require_session(&rt.active_composer.lock().unwrap(), &session_id)?.lifetime.subscribe();
     let ai_cfg = rt.engine.lock().unwrap().config.ai.clone();
     if !ai_cfg.enabled || !ai_cfg.autocomplete_enabled {
         return Ok(AutocompleteResult {
@@ -1484,14 +1536,14 @@ async fn composer_autocomplete(
         });
     }
     let api_key = rt.get_ai_api_key(ai_cfg.provider);
-    providers::llm::generate_autocomplete(
+    during_session(lifetime, providers::llm::generate_autocomplete(
         &ai_cfg,
         api_key.as_deref(),
         &messages,
         reply_to.as_ref(),
         &draft,
         &target_lang,
-    )
+    ))
     .await
 }
 
@@ -1506,57 +1558,71 @@ async fn composer_submit(
     reply_to: Option<CapturedMessage>,
 ) -> Result<(), String> {
     // A delayed translation must never be inserted into a newer conversation.
-    require_session(&rt.active_composer.lock().unwrap(), &session_id)?;
+    let lifetime = require_session(&rt.active_composer.lock().unwrap(), &session_id)?.lifetime.subscribe();
     let final_text = if let Some(lang) = translate_to.filter(|l| !l.trim().is_empty()) {
         let ai_cfg = rt.engine.lock().unwrap().config.ai.clone();
         let api_key = rt.get_ai_api_key(ai_cfg.provider);
-        providers::llm::translate_reply(
+        during_session(lifetime, providers::llm::translate_reply(
             &ai_cfg,
             api_key.as_deref(),
             &text,
             &lang,
             &messages,
             reply_to.as_ref(),
-        )
+        ))
         .await?
     } else {
         text
     };
 
-    let (target_hwnd, replace_existing) = {
+    let _transition = rt.composer_transition.lock().await;
+    let session = {
         let mut guard = rt.active_composer.lock().unwrap();
-        let s = require_session(&guard, &session_id)?;
-        let target = (s.target_hwnd, s.payload.has_initial_draft);
-        guard.take();
-        target
+        require_session(&guard, &session_id)?;
+        guard.take().ok_or_else(session_ended)?
     };
-
+    session.lifetime.send_replace(());
+    let target_hwnd = session.target_hwnd;
+    let owner = composer_hwnd(&app);
+    let replace_existing = session.payload.has_initial_draft;
     rt.hide_composer_view(&app);
 
-    tokio::task::spawn_blocking(move || {
+    let result = tokio::task::spawn_blocking(move || {
         std::thread::sleep(Duration::from_millis(65));
-        composer_win::paste_text_to_hwnd(target_hwnd, &final_text, replace_existing)
+        composer_win::paste_text_to_hwnd(target_hwnd, owner, &final_text, replace_existing)
     })
     .await
-    .map_err(|e| e.to_string())??;
+    .map_err(|e| e.to_string()).and_then(|r| r);
 
-    Ok(())
+    // Keep the edited text and show the failure so the user can copy or retry it.
+    if result.is_err() && rt.engine.lock().unwrap().config.ai.enabled {
+        *rt.active_composer.lock().unwrap() = Some(session);
+        if let Some(win) = app.get_webview_window("composer") {
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+    }
+    result
 }
 
 #[tauri::command]
-fn composer_cancel(app: AppHandle, rt: State<'_, Arc<SharedRuntime>>) {
-    let target_hwnd = rt
-        .active_composer
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|s| s.target_hwnd)
-        .unwrap_or(0);
-    rt.hide_composer_window(&app);
+fn composer_cancel(app: AppHandle, rt: State<'_, Arc<SharedRuntime>>, session_id: String) {
+    let target_hwnd = {
+        let mut guard = rt.active_composer.lock().unwrap();
+        let Ok(s) = require_session(&guard, &session_id) else { return };
+        let hwnd = s.target_hwnd;
+        guard.take();
+        hwnd
+    };
+    rt.hide_composer_view(&app);
     if target_hwnd != 0 {
+        let runtime = Arc::clone(&rt);
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(45));
-            composer_win::restore_target_focus(target_hwnd);
+            let Ok(_transition) = runtime.composer_transition.try_lock() else { return };
+            if runtime.active_composer.lock().unwrap().is_none() {
+                composer_win::restore_target_focus(target_hwnd);
+            }
         });
     }
 }
@@ -1591,41 +1657,12 @@ pub fn run() {
                         hide_custom_popup(handle);
                         rt_menu.emit_snapshot(handle);
                     }
-                    "snooze_30" => {
-                        let until = Utc::now().timestamp_millis() + 30 * 60_000;
-                        let cfg = {
-                            let mut eng = rt_menu.engine.lock().unwrap();
-                            let mut next = eng.config.clone();
-                            next.preferences.notifications_paused = false;
-                            next.preferences.snooze_until = Some(until);
-                            eng.update_config(next.clone());
-                            next
-                        };
-                        let _ = rt_menu.store.save(&cfg);
-                        rt_menu.emit_snapshot(handle);
-                    }
-                    "pause_forever" => {
-                        let cfg = {
-                            let mut eng = rt_menu.engine.lock().unwrap();
-                            let mut next = eng.config.clone();
-                            next.preferences.notifications_paused = true;
-                            next.preferences.snooze_until = None;
-                            eng.update_config(next.clone());
-                            next
-                        };
-                        let _ = rt_menu.store.save(&cfg);
-                        rt_menu.emit_snapshot(handle);
-                    }
-                    "snooze_off" => {
-                        let cfg = {
-                            let mut eng = rt_menu.engine.lock().unwrap();
-                            let mut next = eng.config.clone();
-                            next.preferences.notifications_paused = false;
-                            next.preferences.snooze_until = None;
-                            eng.update_config(next.clone());
-                            next
-                        };
-                        let _ = rt_menu.store.save(&cfg);
+                    "snooze_30" | "pause_forever" | "snooze_off" => {
+                        let until = (action_id == "snooze_30")
+                            .then(|| Utc::now().timestamp_millis() + 30 * 60_000);
+                        if let Err(err) = rt_menu.set_pause(action_id == "pause_forever", until) {
+                            let _ = handle.notification().builder().title("O!o!").body(err).show();
+                        }
                         rt_menu.emit_snapshot(handle);
                     }
                     "refresh" => {

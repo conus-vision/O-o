@@ -8,8 +8,8 @@ authors:
     affiliation: Conus Vision
 repository-code: "https://github.com/conus-vision/O-o"
 url: "https://o-o.conus.vision/"
-version: "1.0.0-alpha.1"
-date-released: 2026-12-20
+version: "1.0.0-alpha.2"
+date-released: 2026-12-29
 keywords:
   - Windows
   - system tray

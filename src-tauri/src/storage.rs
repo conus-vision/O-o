@@ -73,9 +73,14 @@ impl ConfigStore {
             .map_err(|e| format!("Keyring init error: {e}"))?;
         let trimmed = secret.trim();
         if trimmed.is_empty() {
-            let _ = entry.delete_credential();
-            if let Ok(legacy) = keyring::Entry::new(LEGACY_KEYRING_SERVICE, key) {
-                let _ = legacy.delete_credential();
+            // Delete the fallback first so it cannot restore a cleared secret.
+            let legacy = keyring::Entry::new(LEGACY_KEYRING_SERVICE, key)
+                .map_err(|e| format!("Keyring init error: {e}"))?;
+            for stored in [legacy, entry] {
+                match stored.delete_credential() {
+                    Ok(()) | Err(keyring::Error::NoEntry) => {}
+                    Err(e) => return Err(format!("Keyring delete error: {e}")),
+                }
             }
             Ok(())
         } else {

@@ -179,7 +179,7 @@ mod imp {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+    use windows_sys::Win32::Foundation::{GlobalFree, HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
         BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
         GetDC, GetDIBits, GetMonitorInfoW, MonitorFromWindow, ReleaseDC, SelectObject,
@@ -187,10 +187,11 @@ mod imp {
         MONITOR_DEFAULTTONEAREST, SRCCOPY,
     };
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+        CloseClipboard, CountClipboardFormats, EmptyClipboard, GetClipboardData,
+        GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
-        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+        GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
     };
     use windows_sys::Win32::System::Threading::{
         AttachThreadInput, GetCurrentThreadId,
@@ -752,6 +753,7 @@ mod imp {
         draft_text: String,
         messages_text: String,
         had_focused_input: bool,
+        password_field: bool,
     }
 
     fn capture_via_uia(target_hwnd: HWND, win_rect: &RECT, collect_messages: bool) -> UiaCapture {
@@ -771,6 +773,7 @@ mod imp {
             draft_text: String::new(),
             messages_text: String::new(),
             had_focused_input: false,
+            password_field: false,
         };
 
         unsafe {
@@ -783,6 +786,10 @@ mod imp {
 
             // 1. Inspect focused element for bounding rect & existing draft text
             if let Ok(focused) = uia.GetFocusedElement() {
+                if focused.CurrentIsPassword().is_ok_and(|value| value.as_bool()) {
+                    out.password_field = true;
+                    return out;
+                }
                 if let Ok(r) = focused.CurrentBoundingRectangle() {
                     let w = r.right - r.left;
                     let h = r.bottom - r.top;
@@ -944,16 +951,14 @@ mod imp {
                 if OpenClipboard(std::ptr::null_mut()) != 0 {
                     let h = GetClipboardData(CF_UNICODETEXT);
                     let text = if !h.is_null() {
+                        let units = GlobalSize(h) / std::mem::size_of::<u16>();
                         let ptr = GlobalLock(h) as *const u16;
                         if !ptr.is_null() {
-                            let mut len = 0usize;
-                            while *ptr.add(len) != 0 && len < 65_536 {
-                                len += 1;
-                            }
-                            let slice = std::slice::from_raw_parts(ptr, len);
-                            let s = String::from_utf16_lossy(slice);
+                            // A clipboard provider may omit the terminator. Stay inside the allocation.
+                            let slice = std::slice::from_raw_parts(ptr, units.min(1_048_576));
+                            let s = decode_clipboard_text(slice);
                             GlobalUnlock(h);
-                            Some(s)
+                            s
                         } else {
                             None
                         }
@@ -969,30 +974,45 @@ mod imp {
         }
     }
 
-    fn write_clipboard_text(text: &str) -> bool {
+    pub(super) fn decode_clipboard_text(units: &[u16]) -> Option<String> {
+        let end = units.iter().position(|&c| c == 0)?;
+        String::from_utf16(&units[..end]).ok()
+    }
+
+    // Compare while holding the clipboard open to avoid overwriting a newer copy.
+    fn write_clipboard_text(owner: HWND, text: &str, expected_sequence: u32) -> Option<u32> {
+        if owner.is_null() || text.contains('\0') {
+            return None;
+        }
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         let bytes = wide.len() * std::mem::size_of::<u16>();
         unsafe {
             for _ in 0..5 {
-                if OpenClipboard(std::ptr::null_mut()) != 0 {
-                    EmptyClipboard();
+                if OpenClipboard(owner) != 0 {
+                    if GetClipboardSequenceNumber() != expected_sequence {
+                        CloseClipboard();
+                        return None;
+                    }
                     let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
                     if !hmem.is_null() {
                         let dst = GlobalLock(hmem) as *mut u16;
                         if !dst.is_null() {
                             std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
                             GlobalUnlock(hmem);
-                            let ok = !SetClipboardData(CF_UNICODETEXT, hmem).is_null();
-                            CloseClipboard();
-                            return ok;
+                            if EmptyClipboard() != 0 && !SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                                let sequence = GetClipboardSequenceNumber();
+                                CloseClipboard();
+                                return Some(sequence);
+                            }
                         }
+                        GlobalFree(hmem);
                     }
                     CloseClipboard();
-                    return false;
+                    return None;
                 }
                 std::thread::sleep(Duration::from_millis(12));
             }
-            false
+            None
         }
     }
 
@@ -1011,13 +1031,13 @@ mod imp {
         }
     }
 
-    fn send_inputs(inputs: &[INPUT]) {
+    fn send_inputs(inputs: &[INPUT]) -> bool {
         unsafe {
             SendInput(
                 inputs.len() as u32,
                 inputs.as_ptr(),
                 std::mem::size_of::<INPUT>() as i32,
-            );
+            ) == inputs.len() as u32
         }
     }
 
@@ -1049,37 +1069,47 @@ mod imp {
         std::thread::sleep(Duration::from_millis(15));
     }
 
-    fn send_ctrl_key(vk: u16) {
+    fn send_ctrl_key(vk: u16) -> bool {
         let seq = [
             key_input(VK_CONTROL, false),
             key_input(vk, false),
             key_input(vk, true),
             key_input(VK_CONTROL, true),
         ];
-        send_inputs(&seq);
+        send_inputs(&seq)
     }
 
-    fn try_read_draft_via_clipboard() -> String {
-        const SENTINEL: &str = "__O_O_DRAFT_EMPTY_SENTINEL__";
-        wait_and_release_modifiers(340);
-        let saved = read_clipboard_text();
-        if !write_clipboard_text(SENTINEL) {
+    fn try_read_draft_via_clipboard(hwnd: HWND, owner: HWND) -> String {
+        if owner.is_null() || unsafe { GetForegroundWindow() } != hwnd {
             return String::new();
         }
-        send_ctrl_key(b'A' as u16);
+        wait_and_release_modifiers(340);
+        let before = unsafe { GetClipboardSequenceNumber() };
+        let saved = read_clipboard_text();
+        // Never replace an image/file clipboard just to probe an empty input.
+        if (saved.is_none() && unsafe { CountClipboardFormats() } > 0)
+            || unsafe { GetForegroundWindow() } != hwnd
+            || !send_ctrl_key(b'A' as u16)
+        {
+            return String::new();
+        }
         std::thread::sleep(Duration::from_millis(35));
-        send_ctrl_key(b'C' as u16);
+        if unsafe { GetForegroundWindow() } != hwnd
+            || unsafe { GetClipboardSequenceNumber() } != before
+            || !send_ctrl_key(b'C' as u16)
+        {
+            return String::new();
+        }
         std::thread::sleep(Duration::from_millis(75));
 
-        let copied = read_clipboard_text().unwrap_or_default();
-        // Restore previous clipboard immediately
-        if let Some(prev) = saved {
-            let _ = write_clipboard_text(&prev);
-        } else {
-            let _ = write_clipboard_text("");
+        let after = unsafe { GetClipboardSequenceNumber() };
+        if after == before || unsafe { GetForegroundWindow() } != hwnd {
+            return String::new();
         }
-
-        if copied == SENTINEL || copied.trim().is_empty() {
+        let Some(copied) = read_clipboard_text() else { return String::new() };
+        if write_clipboard_text(owner, saved.as_deref().unwrap_or(""), after).is_none()
+            || copied.trim().is_empty()
+        {
             return String::new();
         }
         // Guard against accidentally selecting an entire webpage / huge document
@@ -1127,6 +1157,7 @@ mod imp {
 
     pub fn paste_text_to_hwnd(
         target_hwnd: isize,
+        clipboard_owner: isize,
         text: &str,
         replace_existing: bool,
     ) -> Result<(), String> {
@@ -1146,32 +1177,39 @@ mod imp {
         if unsafe { GetForegroundWindow() } != hwnd {
             return Err(crate::models::ui_language().text("The original window lost focus", "Початкове вікно втратило фокус", "La fenêtre initiale a perdu le focus", "Исходное окно потеряло фокус").into());
         }
+        let before = unsafe { GetClipboardSequenceNumber() };
         let saved_clip = read_clipboard_text();
-        if !write_clipboard_text(text) {
+        let owner = clipboard_owner as HWND;
+        let Some(ours) = write_clipboard_text(owner, text, before) else {
             return Err(crate::models::ui_language().text(
                 "Could not copy text to the clipboard",
                 "Не вдалося скопіювати текст у буфер обміну",
-                "Impossible de copier dans le presse-papiers",
+                "Impossible de copier du texte dans le presse-papiers",
                 "Не удалось записать текст в буфер обмена",
             ).to_string());
-        }
+        };
 
-        if replace_existing {
-            send_ctrl_key(b'A' as u16);
+        let send_to_target = |key: u8| {
+            (unsafe { GetForegroundWindow() == hwnd && GetClipboardSequenceNumber() == ours })
+                && send_ctrl_key(key as u16)
+        };
+        let selected = !replace_existing || send_to_target(b'A');
+        if replace_existing && selected {
             std::thread::sleep(Duration::from_millis(35));
         }
-        if unsafe { GetForegroundWindow() } != hwnd {
-            if let Some(prev) = saved_clip {
-                let _ = write_clipboard_text(&prev);
-            }
-            return Err(crate::models::ui_language().text("The original window lost focus", "Початкове вікно втратило фокус", "La fenêtre initiale a perdu le focus", "Исходное окно потеряло фокус").into());
+        let pasted = selected && send_to_target(b'V');
+        if pasted {
+            // Give Electron/WebView2/Qt time to consume the paste.
+            std::thread::sleep(Duration::from_millis(220));
         }
-        send_ctrl_key(b'V' as u16);
-
-        // Wait for target app (Electron/WebView2/Qt) to consume paste before restoring clipboard
-        std::thread::sleep(Duration::from_millis(220));
-        if let Some(prev) = saved_clip {
-            let _ = write_clipboard_text(&prev);
+        let _ = write_clipboard_text(owner, saved_clip.as_deref().unwrap_or(""), ours);
+        if !pasted {
+            return Err(crate::models::ui_language().text(
+                "Could not paste. Check the original window and clipboard.",
+                "Не вдалося вставити текст. Перевірте початкове вікно й буфер обміну.",
+                "Collage impossible. Vérifiez la fenêtre initiale et le presse-papiers.",
+                "Не удалось вставить текст. Проверьте исходное окно и буфер обмена.",
+            ).to_string());
         }
         Ok(())
     }
@@ -1201,28 +1239,14 @@ mod imp {
     }
 
     pub fn capture_active_window_context(
+        clipboard_owner: isize,
         ocr_mode: OcrMode,
         always_use_ocr: bool,
         native_lang: &str,
-    ) -> CapturedContext {
+    ) -> Option<CapturedContext> {
         let hwnd = unsafe { GetForegroundWindow() };
         if hwnd.is_null() {
-            return CapturedContext {
-                target_hwnd: 0,
-                monitor_rect: (0, 0, 1280, 720),
-                app_title: String::new(),
-                capture_method: "none".to_string(),
-                raw_context: String::new(),
-                draft_text: String::new(),
-                has_initial_draft: false,
-                screenshot_png_b64: None,
-                ocr_warning: Some(crate::models::ui_language().text(
-                "No active window",
-                "Немає активного вікна",
-                "Aucune fenêtre active",
-                "Нет активного окна",
-            ).to_string()),
-            };
+            return None;
         }
 
         let app_title = get_window_title(hwnd);
@@ -1247,21 +1271,20 @@ mod imp {
         let ww = (wr - wl).max(16);
         let wh = (wb - wt).max(16);
 
-        // 1. Capture screen pixels BEFORE any clipboard/overlay activity
-        let full_capture = capture_screen_bgra(wl, wt, ww, wh);
-
-        // 2. UI Automation inspection (focused input rect + draft + messages above input)
+        // Stop before a screenshot or clipboard probe if UIA identifies a password field.
         let uia = capture_via_uia(hwnd, &win_rect, !always_use_ocr);
-
-        // 3. Existing draft text (UIA first, safe clipboard fallback if empty)
+        if uia.password_field || unsafe { GetForegroundWindow() } != hwnd {
+            return None;
+        }
+        let full_capture = capture_screen_bgra(wl, wt, ww, wh);
+        let caret_pt = get_caret_screen_point(hwnd);
         let mut draft_text = uia.draft_text;
-        if draft_text.is_empty() {
-            draft_text = try_read_draft_via_clipboard();
+        if draft_text.is_empty() && (uia.had_focused_input || caret_pt.is_some()) {
+            draft_text = try_read_draft_via_clipboard(hwnd, clipboard_owner as HWND);
         }
         let has_initial_draft = !draft_text.trim().is_empty();
 
-        // 4. Compute smart crop region strictly above the input field (excluding messenger sidebar)
-        let caret_pt = get_caret_screen_point(hwnd);
+        // Crop above the input field and exclude the messenger sidebar.
         let title_low = app_title.to_lowercase();
         let is_split_messenger = title_low.contains("viber")
             || title_low.contains("telegram")
@@ -1374,7 +1397,10 @@ mod imp {
             )
         };
 
-        CapturedContext {
+        if unsafe { GetForegroundWindow() } != hwnd {
+            return None;
+        }
+        Some(CapturedContext {
             target_hwnd: hwnd as isize,
             monitor_rect,
             app_title,
@@ -1384,7 +1410,7 @@ mod imp {
             has_initial_draft,
             screenshot_png_b64,
             ocr_warning,
-        }
+        })
     }
 }
 
@@ -1406,24 +1432,15 @@ mod imp {
         Vec::new()
     }
     pub fn capture_active_window_context(
+        _clipboard_owner: isize,
         _ocr_mode: OcrMode,
         _always_use_ocr: bool,
         _native_lang: &str,
-    ) -> CapturedContext {
-        CapturedContext {
-            target_hwnd: 0,
-            monitor_rect: (0, 0, 1280, 720),
-            app_title: String::new(),
-            capture_method: "none".to_string(),
-            raw_context: String::new(),
-            draft_text: String::new(),
-            has_initial_draft: false,
-            screenshot_png_b64: None,
-            ocr_warning: Some("AI Composer capture supported on Windows".to_string()),
-        }
+    ) -> Option<CapturedContext> {
+        None
     }
     pub fn restore_target_focus(_target_hwnd: isize) {}
-    pub fn paste_text_to_hwnd(_target_hwnd: isize, _text: &str, _replace_existing: bool) -> Result<(), String> {
+    pub fn paste_text_to_hwnd(_target_hwnd: isize, _clipboard_owner: isize, _text: &str, _replace_existing: bool) -> Result<(), String> {
         Err("Not supported on this OS".to_string())
     }
 }
@@ -1461,6 +1478,16 @@ mod tests {
             repair_ocr_urls("Check bgps://qithub.com/user/repo and bgps://welockai.com"),
             "Check https://github.com/user/repo and https://welockai.com"
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn clipboard_text_must_be_terminated_within_the_allocation() {
+        assert_eq!(imp::decode_clipboard_text(&[]), None);
+        assert_eq!(imp::decode_clipboard_text(&[65, 66]), None);
+        assert_eq!(imp::decode_clipboard_text(&[0xd800, 0]), None);
+        let units: Vec<u16> = "Привіт 🙂\0old data".encode_utf16().collect();
+        assert_eq!(imp::decode_clipboard_text(&units).as_deref(), Some("Привіт 🙂"));
     }
 
     #[cfg(target_os = "windows")]

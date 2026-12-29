@@ -1,8 +1,30 @@
-# O!o! 1.0 Alpha code review
+# O!o! 1.0 Alpha 2 code review
 
-Review date 2026-12-20. Scope includes the Windows Tauri service, React windows, the rules engine, credential handling, the webhook and the optional AI composer. Checks use synthetic data unless explicitly indicated.
+Updated 2026-12-29. Scope includes the Windows Tauri service, React windows, the rules engine, credential handling, the webhook and the optional AI composer. Checks use synthetic data unless explicitly indicated.
 
-## Fixed for this release
+## Alpha 2
+
+- **Voice typing.** The editor starts with the writing language. The microphone language can change independently of the translation target. A local AudioWorklet delivers 16 kHz mono samples to a dedicated TinyASR worker. Partial results stay in the preview. Only the final transcript changes the original selection. The editor blocks paste actions and autocomplete while dictation is active. Stop finishes the current segment. Escape, loss of focus while recording or a new session discards it. A timer ends each segment after 90 seconds.
+- **Downloads.** The app asks before downloading missing files from the [pinned upstream revision](https://github.com/dkaraush/tinyasr/tree/8bdecc4d2bdd3eb53f3c7961372f8b102ea86dd0). The worker checks file length and SHA-256 on both download and cache reads. The cache `o-o-tinyasr-v10` holds compressed models and the WASM binary. Audio is transient. The configured provider can receive completed drafts when autocomplete resumes or the user requests translation.
+- **Failed writes.** Contact rules, service changes and tray pauses previously modified live state before the settings file was saved. A failed change could remove unread items or leave a pause active. The engine now saves the candidate configuration under the same lock before applying it. A regression test simulates a failed save. Unrelated updates also preserve the AI health result.
+- **Credential removal.** The previous path ignored keyring deletion failures. It now deletes the legacy fallback first and propagates unexpected errors. Credential status comes from the keyring. Saving a credential no longer depends on an additional settings file write.
+- **Editing.** Windows line endings are normalized before applying textarea offsets. The editor distinguishes the speech language from the target language. The fixes from the [composer follow-up](#composer-follow-up) below are included.
+
+The Alpha 2 checks passed 44 Rust and 14 Vitest tests, TypeScript checking and the production Vite build. The browser tests used a simulated Tauri bridge. Chromium transcribed prerecorded English through the real audio pipeline and downloaded the model from GitHub. Microsoft Edge transcribed Russian, Ukrainian and French samples using locally supplied copies of the upstream files. The test clips were synthesized. All nine packs were also verified with silent input across all 15 language selections. These checks do not measure recognition accuracy in real conversations.
+
+After `npm run build`, install Python Playwright and its Chromium browser and run these checks from the repository root. Supply a short English speech file and a word it contains.
+
+```powershell
+python tests/composer_smoke.py
+python tests/voice_smoke.py path/to/sample.wav --contains hello
+python tests/voice_smoke.py path/to/russian.mp3 --language ru --contains документы --edge
+```
+
+The voice test supplies an in-memory microphone. It checks selection replacement, suppression of submit, cache reuse, corruption rejection, permission denial, silence, cancellation and a permission grant arriving after the chat changes. Add `--all-languages` to exercise all language packs (about 310 MB). For offline tests use `--assets path/to/files` with the pinned `tinyasr.wasm`, `silero_vad.onnx.gz` and relevant `*.tzf.gz` files together in one directory.
+
+For a native check, use a disposable conversation. Deny microphone access and confirm that the draft survives. Enable access and dictate short phrases in your languages. Check the final text, stop and cancel, change focus, then verify both paste shortcuts. Real microphone drivers, WebView2 permission dialogs, long sessions, live clients and Windows clipboard timing still need hands-on checks.
+
+## Alpha 1 fixes
 
 | Finding | Change and evidence |
 | --- | --- |
@@ -16,6 +38,23 @@ Review date 2026-12-20. Scope includes the Windows Tauri service, React windows,
 | Repeated startup writes and late event subscriptions could produce inconsistent UI state. | Preferences only change Windows startup when its value changes. Late subscriptions are disposed on unmount. |
 | Very recent alerts could show zero minutes. | Shared relative time formatting handles the entire first minute. |
 
+## Composer follow-up
+
+The project owner confirmed a working local Ollama setup before this review. The following changes were made after `v1.0.0-alpha.1` and shipped in Alpha 2.
+
+| Finding | Change and evidence |
+| --- | --- |
+| Two UTF-8 indexing errors could abort the release process. | Tests reproduced crashes for `«Дякую!»` and `İ` in a tagged response. Quote removal now works on characters. Only ASCII tag names are folded when calculating offsets. |
+| Incomplete model output could appear in a translation. | A truncated thinking block produces an error. The loopback Ollama fixture covers legacy request retry, Unicode autocomplete, duplicate removal, translation and empty output. |
+| Delayed suggestions could replace newer text. Closing the editor could trigger another request. | Composer requests and cancellations use a session ID. Dropping a session interrupts the client request. The renderer clears stale results on edits, cursor movement, cancellation and successful insertion. A provider may have already processed data it received. |
+| Language detection could overwrite the selected target or assume Russian for an English chat. | An explicit choice takes precedence for the current session. Otherwise the selected message, conversation and configured writing language supply the target in that order. Short UI Automation hints no longer suppress an explicitly selected Vision capture. |
+| Model discovery could silently replace the configured model and other settings. | Discovery is read-only and ignores results from an earlier URL. AI settings are saved before updating the running configuration. |
+| A failed paste hid the draft. Clipboard reads could exceed the allocation. | Detected paste failures reopen the editor. Clipboard decoding is bounded and tested against malformed UTF-16. Capture checks the foreground window and skips fields marked as passwords by UI Automation. Clipboard restoration checks the sequence number. |
+
+The follow-up passed 43 Rust tests, 11 Vitest tests, TypeScript checks and a Vite production build. After `npm run build`, run `python tests/composer_smoke.py` with Python Playwright and Chromium installed. The test uses the built UI with simulated Tauri commands and checks delayed responses, Tab and arrow keys, language selection, cancellation, paste errors and out-of-order model discovery.
+
+Native focus, clipboard timing, Windows OCR and real chat clients still need an end-to-end check of this build. Successful keyboard injection does not prove the receiving client accepted the paste. Password detection depends on the client exposing the field to Windows.
+
 ## Remaining findings and incomplete work
 
 | Priority | Area | Current limitation and proposed work |
@@ -24,7 +63,7 @@ Review date 2026-12-20. Scope includes the Windows Tauri service, React windows,
 | High | Composer | Foreground window checks cannot detect another conversation in the same window. The text clipboard path does not preserve every non-text format. Test focus changes and add a copy-only fallback before broad rollout. |
 | High | Detection | A failed Windows scan can look like an empty snapshot. Mixed Auto and API sources can double-count an item. Distinguish a failed scan from an empty result and test cross-source deduplication. |
 | Medium | Connector accuracy | API pages are capped. Gmail metadata fetch failures may drop a message. Missing Teams read timestamps can inflate counts. Add pagination and explicit partial-result diagnostics. |
-| Medium | Configuration | Several commands update in-memory state before persistence. A failed save may leave different runtime and disk values. Apply a consistent commit and rollback strategy. |
+| Medium | Configuration | Windows startup, webhook listener changes and the settings file cannot be committed atomically. A failed rollback still needs a recovery flow. |
 | Medium | Account setup | No automatic OAuth token refresh, Telegram personal inbox support or bundled phone bridge. Telegram polling offsets are local to the running process. |
 | Medium | Shortcuts | A hotkey can be unavailable even if its syntax is valid. Registration errors are recorded internally and need a visible recovery action. |
 | Maintenance | Dependencies | Cargo flags future incompatibility in the transitive dependency imap-proto 0.10.2. Evaluate an updated IMAP client before upgrading Rust. |

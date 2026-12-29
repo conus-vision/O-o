@@ -22,7 +22,7 @@ export function AboutDialog({ t, onClose }: { t: Messages; onClose: () => void }
         </button>
         <EyesLogo status="unread" size={64} />
         <h1 id="about-heading"><span>{t.about}</span> O!o!</h1>
-        <strong>{t.version} 1.0 Alpha</strong>
+        <strong>{t.version} 1.0 Alpha 2</strong>
         <p>{t.description}</p>
         <footer>{t.createdBy}<br />{t.author} · Volodymyr Moskvin</footer>
       </div>

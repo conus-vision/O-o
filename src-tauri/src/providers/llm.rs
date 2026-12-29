@@ -7,7 +7,15 @@ use crate::models::{
     ProTestResult,
 };
 
-pub fn language_display_name(code: &str) -> &'static str {
+fn message_language(value: &str) -> Option<String> {
+    let primary = value.trim().split(['-', '_']).next()?;
+    if primary.len() != 2 || !primary.bytes().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    Some(if primary.eq_ignore_ascii_case("ua") { "uk".into() } else { primary.to_ascii_lowercase() })
+}
+
+pub fn language_display_name(code: &str) -> &str {
     match code.trim().to_lowercase().as_str() {
         "ru" => "Русский",
         "uk" | "ua" => "Українська",
@@ -24,7 +32,7 @@ pub fn language_display_name(code: &str) -> &'static str {
         "zh" => "中文",
         "ja" => "日本語",
         "ko" => "한국어",
-        _ => "English",
+        _ => code,
     }
 }
 
@@ -192,6 +200,7 @@ async fn call_ollama(
                 "Ошибка JSON Ollama: {e}"))?;
     v.pointer("/message/content")
         .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
         .map(|s| s.to_string())
         .ok_or_else(|| crate::models::ui_language().text(
                 "Empty Ollama response",
@@ -567,21 +576,27 @@ async fn chat_completion(
 }
 
 fn strip_think_blocks(raw: &str) -> String {
-    let mut text = raw.trim().to_string();
-    while let (Some(s), Some(e)) = (text.find("<think>"), text.find("</think>")) {
-        if e > s {
-            text.replace_range(s..e + "</think>".len(), "");
-        } else {
-            break;
-        }
+    let lower = raw.to_ascii_lowercase();
+    let mut text = String::new();
+    let mut cursor = 0;
+    while let Some(start) = lower[cursor..].find("<think>") {
+        text.push_str(&raw[cursor..cursor + start]);
+        cursor += start + "<think>".len();
+        let Some(end) = lower[cursor..].find("</think>") else {
+            // A truncated response must not paste the model's internal notes.
+            return String::new();
+        };
+        cursor += end + "</think>".len();
     }
-    text
+    text.push_str(&raw[cursor..]);
+    text.trim().to_string()
 }
 
 fn extract_tag_value<'a>(block: &'a str, tag: &str) -> Option<&'a str> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
-    let low = block.to_lowercase();
+    // Only tag names are case-insensitive. Unicode case folding can change byte offsets.
+    let low = block.to_ascii_lowercase();
     let s = low.find(&open)? + open.len();
     let e = low[s..].find(&close).map(|rel| s + rel).unwrap_or(block.len());
     let slice = block[s..e].trim();
@@ -597,14 +612,12 @@ pub(crate) fn parse_tagged_context(
     native_code: &str,
 ) -> Option<ContextAnalysisResult> {
     let cleaned = strip_think_blocks(raw);
-    let low = cleaned.to_lowercase();
+    let low = cleaned.to_ascii_lowercase();
     if !low.contains("<msg>") {
         return None;
     }
 
-    let header_lang = extract_tag_value(&cleaned, "chat_lang")
-        .map(|s| s.trim().to_lowercase())
-        .filter(|s| s.len() >= 2 && s.len() <= 5);
+    let header_lang = extract_tag_value(&cleaned, "chat_lang").and_then(message_language);
 
     let mut messages = Vec::new();
     let mut cursor = 0usize;
@@ -625,9 +638,7 @@ pub(crate) fn parse_tagged_context(
         let sender = extract_tag_value(block, "sender")
             .filter(|s| !s.eq_ignore_ascii_case("null") && !s.eq_ignore_ascii_case("none"))
             .map(|s| s.to_string());
-        let lang = extract_tag_value(block, "lang")
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| s.len() >= 2 && s.len() <= 5);
+        let lang = extract_tag_value(block, "lang").and_then(message_language);
         let translated = extract_tag_value(block, "trans")
             .filter(|s| {
                 !s.eq_ignore_ascii_case("null")
@@ -809,11 +820,9 @@ fn recover_truncated_messages_json(input: &str) -> Option<Value> {
 pub(crate) fn normalize_completion_suffix(draft: &str, raw_suggestion: &str) -> Option<String> {
     let mut s = raw_suggestion.trim_matches(|c| c == '\r' || c == '\n');
     // Strip wrapping quotes if LLM enclosed the suggestion in quotes
-    if s.len() >= 2
-        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('«') && s.ends_with('»')))
-    {
-        s = &s[1..s.len() - 1];
-    }
+    s = s.strip_prefix('"').and_then(|v| v.strip_suffix('"'))
+        .or_else(|| s.strip_prefix('«').and_then(|v| v.strip_suffix('»')))
+        .unwrap_or(s);
     if s.trim().is_empty() {
         return None;
     }
@@ -836,12 +845,12 @@ pub(crate) fn normalize_completion_suffix(draft: &str, raw_suggestion: &str) -> 
                 .map(|(idx, _)| idx)
                 .unwrap_or(s.len());
             s = &s[byte_cut..];
-            if draft.ends_with(char::is_whitespace) {
-                s = s.trim_start();
-            }
         }
     }
 
+    if draft.ends_with(char::is_whitespace) {
+        s = s.trim_start();
+    }
     if s.trim().is_empty() {
         return None;
     }
@@ -941,8 +950,7 @@ pub async fn analyze_context(
         let detected_language = val
             .get("detectedLanguage")
             .and_then(Value::as_str)
-            .map(|s| s.trim().to_lowercase())
-            .filter(|s| !s.is_empty())
+            .and_then(message_language)
             .unwrap_or_else(|| native_code.clone());
 
         let mut messages = Vec::new();
@@ -965,8 +973,7 @@ pub async fn analyze_context(
                 let lang = item
                     .get("lang")
                     .and_then(Value::as_str)
-                    .map(|s| s.trim().to_lowercase())
-                    .filter(|s| !s.is_empty());
+                    .and_then(message_language);
                 let translated = item
                     .get("translated")
                     .and_then(Value::as_str)
@@ -1253,17 +1260,8 @@ pub async fn translate_reply(
     );
 
     let user_prompt = format!("Reply to translate:\n{text}{ctx_hint}");
-    let mut out = chat_completion(cfg, api_key, &system, &user_prompt, None, false, 800).await?;
-
-    // Strip accidental <think> blocks
-    while let (Some(s), Some(e)) = (out.find("<think>"), out.find("</think>")) {
-        if e > s {
-            out.replace_range(s..e + "</think>".len(), "");
-        } else {
-            break;
-        }
-    }
-    let cleaned = out.trim().trim_matches('"').trim().to_string();
+    let out = chat_completion(cfg, api_key, &system, &user_prompt, None, false, 800).await?;
+    let cleaned = strip_think_blocks(&out).trim_matches('"').trim().to_string();
     if cleaned.is_empty() {
         Err(crate::models::ui_language().text(
                 "The translation was empty",
@@ -1357,6 +1355,87 @@ mod tests {
         assert!(ctx.contains("Разрабатываю AI-инструменты"));
         assert!(ctx.contains("Коротко и дружелюбно"));
         assert!(ctx.contains("Локальные LLM, музыка"));
+    }
+
+    #[test]
+    fn language_tags_use_the_primary_code_and_ignore_invalid_values() {
+        assert_eq!(message_language("fr-CA").as_deref(), Some("fr"));
+        assert_eq!(message_language("UA").as_deref(), Some("uk"));
+        assert_eq!(message_language("unknown"), None);
+        assert_eq!(message_language("??"), None);
+    }
+
+    #[tokio::test]
+    async fn ollama_chat_handles_legacy_retry_suggestions_and_translation() {
+        use tiny_http::{Response, Server};
+
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let cfg = AiConfig {
+            ollama_url: format!("http://{}", server.server_addr()),
+            ollama_model: "fixture".into(),
+            provider: LlmProviderKind::Ollama,
+            ..AiConfig::default()
+        };
+        let provider = std::thread::spawn(move || {
+            for (i, content) in [
+                "unsupported field think",
+                r#"{"suggestions":["«Дякую, завтра»", " завтра", " сьогодні"]}"#,
+                "<think>notes</think>Merci, à demain !",
+                "<think>unfinished",
+                "  ",
+            ].iter().enumerate() {
+                let mut req = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+                assert_eq!(req.url(), "/api/chat");
+                let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+                assert_eq!(body["model"], "fixture");
+                assert_eq!(body["stream"], false);
+                if i == 1 {
+                    assert!(body.get("think").is_none());
+                } else {
+                    assert_eq!(body["think"], false);
+                }
+                if i == 2 {
+                    assert!(body["messages"][0]["content"].as_str().unwrap().contains("Français"));
+                }
+                let response = if i == 0 {
+                    Response::from_string(*content).with_status_code(400)
+                } else {
+                    Response::from_string(json!({"message":{"content": content}}).to_string())
+                };
+                req.respond(response).unwrap();
+            }
+        });
+        let result = generate_autocomplete(&cfg, None, &[], None, "Дякую,", "fr").await.unwrap();
+        assert_eq!(result.suggestions, [" завтра", " сьогодні"]);
+        let translated = translate_reply(&cfg, None, "Дякую, завтра", "fr", &[], None).await.unwrap();
+        assert_eq!(translated, "Merci, à demain !");
+        assert!(translate_reply(&cfg, None, "Hi", "fr", &[], None).await.is_err());
+        assert!(!test_llm_connection(&cfg, None).await.ok);
+        provider.join().unwrap();
+    }
+
+    #[test]
+    fn unicode_quoted_suggestions_keep_their_content() {
+        assert_eq!(normalize_completion_suffix("", "«Дякую!»").as_deref(), Some("Дякую!"));
+        assert_eq!(normalize_completion_suffix("Oui", "«Oui, demain»").as_deref(), Some(", demain"));
+        assert_eq!(normalize_completion_suffix("", "«»"), None);
+        assert_eq!(normalize_completion_suffix("Yes ", " please").as_deref(), Some("please"));
+    }
+
+    #[test]
+    fn unicode_before_and_inside_tags_does_not_shift_offsets() {
+        let raw = "İ<MSG><Sender>İpek</Sender><ORIG>İyi günler 🙂</ORIG></MSG>\n<msg><orig>Привіт</orig></msg>";
+        let parsed = parse_tagged_context(raw, "en").unwrap();
+        assert_eq!(parsed.messages.len(), 2);
+        assert_eq!(parsed.messages[0].sender.as_deref(), Some("İpek"));
+        assert_eq!(parsed.messages[0].original, "İyi günler 🙂");
+        assert_eq!(parsed.messages[1].original, "Привіт");
+    }
+
+    #[test]
+    fn incomplete_thinking_is_never_used_as_a_reply() {
+        assert!(strip_think_blocks("<think>unfinished").is_empty());
+        assert_eq!(strip_think_blocks("<THINK>hidden</THINK>Bonjour"), "Bonjour");
     }
 
     #[test]
